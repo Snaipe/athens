@@ -36,6 +36,11 @@ func (e notABiscuit) TokenUnknown() bool { return true }
 // DefaultTTL is the token lifetime when Config.TTL is zero.
 const DefaultTTL = time.Hour
 
+// NoExpiry, as Config.TTL, mints tokens with no time check at all. They
+// only stop being valid when one of their other checks fails. The value
+// is the same as athens.NoExpiry, which is what Mint then returns.
+const NoExpiry = time.Duration(1<<63 - 1)
+
 // TokenTypeURI is what we report as issued_token_type. There is no
 // IANA-registered token type for biscuits, so this URN is our own.
 const TokenTypeURI = "urn:snai.pe:athens:token-type:biscuit"
@@ -45,6 +50,7 @@ const TokenTypeURI = "urn:snai.pe:athens:token-type:biscuit"
 type Fact struct {
 	// Predicate is the fact name, e.g. "build_id" generates build_id({value}).
 	Predicate string
+
 	// ClaimKey is the key in the claims map.
 	ClaimKey string
 }
@@ -58,12 +64,25 @@ type Check struct {
 
 // Config configures a Minter.
 type Config struct {
-	// TTL is the token lifetime. Defaults to DefaultTTL.
+	// TTL is the token lifetime. Defaults to DefaultTTL; NoExpiry mints
+	// tokens with no time check at all.
 	TTL time.Duration
+
 	// Facts are additional claims to embed as facts.
 	Facts []Fact
+
 	// Checks are additional checks to embed in the authority block.
 	Checks []Check
+
+	// AmbientFacts is called every time we validate a token. The facts it
+	// returns are added to the authorizer before the token's checks run.
+	//
+	// This is because some checks depend on the world rather than on the
+	// token itself (e.g. `check if build_active({build_id})`). The
+	// resource server knows these facts when it authorizes the token, but
+	// we don't when we validate it for introspection, refresh or exchange,
+	// so without this hook such checks always fail.
+	AmbientFacts func(ctx context.Context) ([]biscuit.Fact, error)
 }
 
 // Minter mints and validates biscuit tokens. Keys must be Ed25519.
@@ -71,10 +90,14 @@ type Minter struct {
 	cfg Config
 }
 
-// New returns a Minter for cfg.
+// New returns a Minter for cfg. It panics if the TTL ends up negative or
+// zero, which is a programming error that shows at startup.
 func New(cfg Config) *Minter {
 	if cfg.TTL == 0 {
 		cfg.TTL = DefaultTTL
+	}
+	if cfg.TTL <= 0 {
+		panic("biscuit: Config.TTL must be positive")
 	}
 	return &Minter{cfg: cfg}
 }
@@ -126,10 +149,11 @@ func (m *Minter) Mint(_ context.Context, _ string, key crypto.Signer, _ string, 
 		lines = append(lines, fmt.Sprintf(`%s({%s})`, f.Predicate, paramKey))
 	}
 
-	// Expiry check
-	expiry := time.Now().Add(m.cfg.TTL)
-	params["expiry"] = biscuit.Date(expiry)
-	lines = append(lines, `check if time($t), $t < {expiry}`)
+	// Expiry check (only if the token expires by time at all)
+	if m.cfg.TTL != NoExpiry {
+		params["expiry"] = biscuit.Date(time.Now().Add(m.cfg.TTL))
+		lines = append(lines, `check if time($t), $t < {expiry}`)
+	}
 
 	// User-configured checks with claim substitution
 	for _, c := range m.cfg.Checks {
@@ -166,7 +190,7 @@ func (m *Minter) Mint(_ context.Context, _ string, key crypto.Signer, _ string, 
 // Validate verifies the token against each Ed25519 key in keys and runs
 // its checks against the current time. The claims are read back from the
 // facts.
-func (m *Minter) Validate(_ context.Context, keys map[string]crypto.PublicKey, tokenStr string) (map[string]any, error) {
+func (m *Minter) Validate(ctx context.Context, keys map[string]crypto.PublicKey, tokenStr string) (map[string]any, error) {
 	// If this isn't a biscuit at all, it's another minter's token rather
 	// than a bad one of ours.
 	raw, err := base64.URLEncoding.DecodeString(tokenStr)
@@ -185,7 +209,7 @@ func (m *Minter) Validate(_ context.Context, keys map[string]crypto.PublicKey, t
 			errs = append(errs, fmt.Errorf("key %s: biscuit requires ed25519 key, got %T", kid, key))
 			continue
 		}
-		claims, err := m.authorize(b, pubKey)
+		claims, err := m.authorize(ctx, b, pubKey)
 		if err == nil {
 			return claims, nil
 		}
@@ -197,10 +221,20 @@ func (m *Minter) Validate(_ context.Context, keys map[string]crypto.PublicKey, t
 	return nil, errors.Join(errs...)
 }
 
-func (m *Minter) authorize(b *biscuit.Biscuit, pubKey ed25519.PublicKey) (map[string]any, error) {
+func (m *Minter) authorize(ctx context.Context, b *biscuit.Biscuit, pubKey ed25519.PublicKey) (map[string]any, error) {
 	authorizer, err := b.Authorizer(pubKey)
 	if err != nil {
 		return nil, fmt.Errorf("verifying biscuit: %w", err)
+	}
+
+	if m.cfg.AmbientFacts != nil {
+		facts, err := m.cfg.AmbientFacts(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("gathering ambient facts: %w", err)
+		}
+		for _, f := range facts {
+			authorizer.AddFact(f)
+		}
 	}
 
 	now, err := parser.FromStringFactWithParams(

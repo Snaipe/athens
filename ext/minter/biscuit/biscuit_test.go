@@ -112,3 +112,52 @@ func TestValidateRefusesNonEd25519Key(t *testing.T) {
 		t.Error("minting with an ECDSA key succeeded")
 	}
 }
+
+// Tokens tied to a resource rather than to the clock have no time check,
+// and we can only validate them if the application tells us about the
+// resource.
+func TestResourceBoundToken(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alive := true
+	m := New(Config{
+		TTL:    NoExpiry,
+		Facts:  []Fact{{Predicate: "build_id", ClaimKey: "build_id"}},
+		Checks: []Check{{Template: "check if build_active({build_id})"}},
+		AmbientFacts: func(context.Context) ([]biscuit.Fact, error) {
+			if !alive {
+				return nil, nil
+			}
+			f, err := parser.FromStringFact(`build_active("b-42")`)
+			if err != nil {
+				return nil, err
+			}
+			return []biscuit.Fact{f}, nil
+		},
+	})
+	token, ttl, err := m.Mint(context.Background(), "k1", priv, "", map[string]any{"sub": "u", "token_use": "access", "build_id": "b-42"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ttl != NoExpiry {
+		t.Errorf("ttl = %v, want NoExpiry", ttl)
+	}
+
+	keys := map[string]crypto.PublicKey{"k1": pub}
+	if _, err := m.Validate(context.Background(), keys, token); err != nil {
+		t.Fatalf("live resource: %v", err)
+	}
+	alive = false
+	if _, err := m.Validate(context.Background(), keys, token); err == nil {
+		t.Fatal("token accepted after its resource went away")
+	}
+
+	// Without the hook, we know nothing about the world, so the check
+	// can't pass.
+	bare := New(Config{TTL: NoExpiry, Checks: []Check{{Template: "check if build_active({build_id})"}}})
+	if _, err := bare.Validate(context.Background(), keys, token); err == nil {
+		t.Fatal("resource check passed with no ambient facts")
+	}
+}
