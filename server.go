@@ -55,18 +55,22 @@ type Server struct {
 	// only fills in ReadHeaderTimeout (with DefaultReadHeaderTimeout) if
 	// it is zero.
 	HTTPServer http.Server
+
 	// OpenIDConfig is the discovery document. Issuer is required; we derive
 	// the endpoint URLs left empty from it.
 	OpenIDConfig OpenIDConfiguration
+
 	// Logger gets one line per request, and the cause of every server
 	// error. Optional; defaults to slog.Default.
 	Logger *slog.Logger
 
 	// Connectors are the upstream identity providers users log in with.
 	Connectors []ConnectorConfig
+
 	// Clients looks up registered clients. If it also implements
 	// ClientRegistrar, we serve the RFC 7591/7592 registration endpoints.
 	Clients ClientStore
+
 	// Policy decides what each client may do. Optional; defaults to
 	// DefaultPolicy.
 	Policy Policy
@@ -74,12 +78,15 @@ type Server struct {
 	// AccessTokens mints access tokens. Use RoutingMinter to issue
 	// different formats to different audiences.
 	AccessTokens TokenMinter
+
 	// IDTokens mints ID tokens when the "openid" scope is granted. It must
 	// produce JWTs. Optional; nil disables ID tokens.
 	IDTokens TokenMinter
+
 	// RefreshTokens mints refresh tokens when the "offline_access" scope
 	// is granted. Optional; nil disables refresh tokens.
 	RefreshTokens TokenMinter
+
 	// Validator validates our own tokens, whatever their role or format,
 	// for the refresh grant, userinfo, introspection and revocation. One
 	// validator serves all roles, because the role is read from the
@@ -95,8 +102,10 @@ type Server struct {
 	// ExchangeValidator validates the subject tokens of the token exchange
 	// grant (RFC 8693). Optional; nil disables the grant.
 	ExchangeValidator SubjectTokenValidator
+
 	// ExchangeGuard adds token-format checks to the exchange. Optional.
 	ExchangeGuard ExchangeGuard
+
 	// ExchangeClaims names the form parameters of a token exchange request
 	// that we copy into the issued token's claims, for minters that route
 	// on them or embed them. Reserved claim names are never copied.
@@ -105,10 +114,13 @@ type Server struct {
 	// UserInfo overrides the userinfo endpoint. Optional; by default we
 	// serve the user's stored claims, filtered by scope.
 	UserInfo UserInfoProvider
+
 	// Keys supplies the signing keys and the JWKS.
 	Keys KeyManager
+
 	// Store persists codes, sessions, token status and users.
 	Store Store
+
 	// DeviceVerificationURI is the application's page where a user enters
 	// a device user code (RFC 8628 §3.2). Optional; the device flow is
 	// only served if it is set and Store implements DeviceCodeStore.

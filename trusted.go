@@ -36,15 +36,19 @@ type TrustedIssuer struct {
 	// Issuer is the issuer URL. We compare it to the token's iss claim
 	// before making any network request.
 	Issuer string
+
 	// Client performs the discovery and JWKS requests. If nil, we use a
 	// client with DefaultFetchTimeout.
 	Client *http.Client
+
 	// CacheTTL is how long a fetched key set is reused. Defaults to
 	// DefaultKeyCacheTTL.
 	CacheTTL time.Duration
+
 	// MaxDocumentSize bounds the discovery and JWKS documents. Defaults
 	// to DefaultMaxDocumentSize.
 	MaxDocumentSize int64
+
 	// Audiences, if set, are the aud values a subject token must carry.
 	//
 	// NOTE: if empty, we accept any audience, which means that every token

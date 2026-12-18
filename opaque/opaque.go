@@ -46,6 +46,7 @@ type Store interface {
 type Config struct {
 	// Store is required.
 	Store Store
+
 	// TTL is the token lifetime. Defaults to DefaultTTL.
 	TTL time.Duration
 }

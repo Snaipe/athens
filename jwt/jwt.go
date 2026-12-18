@@ -36,6 +36,7 @@ type Config struct {
 	// Issuer is written as the iss claim, and required of every token we
 	// validate.
 	Issuer string
+
 	// TTL is the token lifetime. Defaults to DefaultTTL.
 	TTL time.Duration
 }

@@ -28,8 +28,10 @@ type ConnectorConfig struct {
 	// ID is what clients pass as the "connection" parameter of the
 	// authorization request to pick this connector.
 	ID string
+
 	// Name is a human-readable label for the login page.
 	Name string
+
 	// Icon is an optional icon URL for the login page.
 	Icon      string
 	Connector Connector
@@ -347,20 +349,26 @@ type Client struct {
 	// Secret is the client secret, for confidential clients. How it is
 	// stored and compared is up to the ClientStore (see ValidateSecret).
 	Secret string
+
 	// RegistrationToken is the RFC 7592 registration access token, for
 	// client self-management. Empty disables self-management.
 	RegistrationToken string
+
 	// RedirectURIs are the redirect URIs the client may use. We match
 	// them exactly.
 	RedirectURIs []string
+
 	// GrantTypes are the grant_type values the client may use. If empty,
 	// authorization_code and refresh_token (the RFC 7591 default).
 	GrantTypes []string
+
 	// ResponseTypes are the response_type values the client may use. If
 	// empty, "code".
 	ResponseTypes []string
+
 	// Scope is the set of scopes the client may request. If empty, any.
 	Scope []string
+
 	// TokenEndpointAuth is the client authentication method: "none" for
 	// public clients, "client_secret_basic" or "client_secret_post".
 	// Empty means either secret method.
@@ -404,6 +412,7 @@ type RegistrationRequest struct {
 	// InitialAccessToken is the bearer token presented with the request,
 	// or "" if there was none.
 	InitialAccessToken string
+
 	// Metadata is the submitted client metadata.
 	Metadata *ClientMetadata
 }
@@ -434,23 +443,30 @@ type GrantRequest struct {
 	// GrantType is the grant_type at the token or device endpoint, or ""
 	// at the authorization endpoint.
 	GrantType string
+
 	// ResponseType is the response_type at the authorization endpoint.
 	ResponseType string
+
 	// Scope is the scope being requested.
 	Scope []string
+
 	// GrantedScope is the scope of the token being presented, for the
 	// refresh_token and token exchange grants (nil otherwise). We have
 	// already checked that Scope is a subset of it.
 	GrantedScope []string
+
 	// Audience is the requested audience of a token exchange, or "" if
 	// none was requested.
 	Audience string
+
 	// SubjectTokenType is the subject_token_type URI of a token exchange,
 	// or "" if the client sent none.
 	SubjectTokenType string
+
 	// CodeChallengeMethod is the PKCE method of an authorization request,
 	// or "" if the client sent no code_challenge.
 	CodeChallengeMethod string
+
 	// SubjectClaims are the verified claims of the subject token of a
 	// token exchange (nil for other grants). This is where a policy looks
 	// when it needs to know who the subject token was issued to or by.
@@ -660,6 +676,7 @@ type DeviceAuth struct {
 	// Interval is the polling interval, in seconds, that the client was
 	// told to respect.
 	Interval int
+
 	// LastPolledAt is when the client last polled the token endpoint with
 	// this device code. We update it through SaveDeviceAuth.
 	LastPolledAt time.Time

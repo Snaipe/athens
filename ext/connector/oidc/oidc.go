@@ -20,6 +20,7 @@ import (
 type Config struct {
 	// Issuer is the provider's issuer URL, used for discovery.
 	Issuer string
+
 	// ClientID and ClientSecret are the credentials registered with the
 	// provider.
 	ClientID     string
