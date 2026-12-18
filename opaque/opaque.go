@@ -4,8 +4,8 @@
 // found in the LICENSE file.
 
 // Package opaque mints random tokens whose claims live in the
-// application's store. They are the usual choice for refresh tokens,
-// which must be revocable at the source.
+// application's store. This is the usual choice for refresh tokens, since
+// those must be revocable at the source.
 package opaque
 
 import (
@@ -25,18 +25,18 @@ const DefaultTTL = time.Hour
 // issues: an opaque access token.
 const TokenTypeURI = "urn:ietf:params:oauth:token-type:access_token"
 
-// Store persists opaque token claims. The application implements it on
-// the same backing store as the rest of its state.
+// Store persists opaque token claims. The consumer implements this
+// on the same backing store used for the rest of their application.
 type Store interface {
 	// SaveToken records the claims under token until expiresAt.
 	SaveToken(ctx context.Context, token string, claims map[string]any, expiresAt time.Time) error
-	// GetToken returns the claims and expiry recorded for token. When it
-	// is not stored the error must be one athens.IsUnknownToken recognises
-	// (athens.UnknownToken builds one). The minter checks the expiry
-	// itself.
+	// GetToken returns the claims and expiry recorded for token. If there
+	// is no such token, the error must be one that athens.IsUnknownToken
+	// recognises (athens.UnknownToken builds one). We check the expiry
+	// ourselves.
 	GetToken(ctx context.Context, token string) (claims map[string]any, expiresAt time.Time, err error)
-	// DeleteToken removes the record. When there is none the error must be
-	// one athens.IsUnknownToken recognises.
+	// DeleteToken removes the record. If there is none, the error must be
+	// one that athens.IsUnknownToken recognises.
 	DeleteToken(ctx context.Context, token string) error
 }
 
@@ -54,8 +54,8 @@ type Minter struct {
 	ttl   time.Duration
 }
 
-// New returns a Minter for cfg. It panics when cfg.Store is nil, which
-// is a programming error visible at startup.
+// New returns a Minter for cfg. It panics if cfg.Store is nil; this is a
+// programming error, and it shows at startup.
 func New(cfg Config) *Minter {
 	if cfg.Store == nil {
 		panic("opaque: Config.Store is required")
@@ -82,7 +82,7 @@ func (m *Minter) Mint(ctx context.Context, _ string, _ crypto.Signer, _ string, 
 	return token, m.ttl, nil
 }
 
-// Validate looks the token up and refuses it once expired.
+// Validate looks the token up, and refuses it if it has expired.
 func (m *Minter) Validate(ctx context.Context, _ map[string]crypto.PublicKey, token string) (map[string]any, error) {
 	claims, expiresAt, err := m.store.GetToken(ctx, token)
 	if err != nil {

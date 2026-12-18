@@ -19,23 +19,25 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 )
 
-// Defaults of TrustedIssuer.
+// Defaults for the TrustedIssuer fields of the same name.
 const (
 	DefaultKeyCacheTTL     = time.Hour
 	DefaultMaxDocumentSize = 1 << 20 // a JWKS of a few keys is under 4 KiB
 	DefaultFetchTimeout    = 10 * time.Second
 )
 
-// TrustedIssuer validates tokens from one OIDC issuer by fetching its JWKS
-// through standard discovery. It implements SubjectTokenValidator; set it
-// as Server.ExchangeValidator. The zero value is not usable; Issuer is
-// required and the other fields have defaults.
+// TrustedIssuer validates tokens from a trusted OIDC issuer by fetching
+// their JWKS via standard OIDC discovery. No federation required; just
+// standard /.well-known/openid-configuration -> jwks_uri -> keys.
+//
+// It implements SubjectTokenValidator. Issuer is required; the other
+// fields have defaults.
 type TrustedIssuer struct {
-	// Issuer is the issuer URL, compared with the token's iss claim before
-	// any network request is made.
+	// Issuer is the issuer URL. We compare it to the token's iss claim
+	// before making any network request.
 	Issuer string
-	// Client performs the discovery and JWKS requests. Nil means a client
-	// with DefaultFetchTimeout.
+	// Client performs the discovery and JWKS requests. If nil, we use a
+	// client with DefaultFetchTimeout.
 	Client *http.Client
 	// CacheTTL is how long a fetched key set is reused. Defaults to
 	// DefaultKeyCacheTTL.
@@ -43,11 +45,12 @@ type TrustedIssuer struct {
 	// MaxDocumentSize bounds the discovery and JWKS documents. Defaults
 	// to DefaultMaxDocumentSize.
 	MaxDocumentSize int64
-	// Audiences, when set, are the aud values a subject token must carry.
-	// Empty accepts any audience: every token the issuer ever issued to
-	// any of its clients can then be exchanged here, which is right only
-	// when the issuer exists for this server. Set it, or check
-	// GrantRequest.SubjectClaims in a Policy.
+	// Audiences, if set, are the aud values a subject token must carry.
+	//
+	// NOTE: if empty, we accept any audience, which means that every token
+	// the issuer ever issued to any of its clients can be exchanged here.
+	// That is only right if the issuer exists for this server. Set this,
+	// or check GrantRequest.SubjectClaims in a Policy.
 	Audiences []string
 
 	mu        sync.Mutex
@@ -56,14 +59,15 @@ type TrustedIssuer struct {
 	refreshed bool // one forced refresh per cache window, on a key the set lacks
 }
 
-// NewTrustedIssuer returns a TrustedIssuer for issuer with default
-// settings.
+// NewTrustedIssuer creates a validator that trusts tokens from the given
+// OIDC issuer. Keys are fetched lazily and cached.
 func NewTrustedIssuer(issuer string) *TrustedIssuer {
 	return &TrustedIssuer{Issuer: issuer}
 }
 
-// client is Client, or a default that follows redirects only to https.
-// A caller-supplied Client decides its own redirect policy.
+// client returns Client, or a default one that only follows redirects to
+// https. Note that a Client the caller supplied gets to decide its own
+// redirect policy.
 func (t *TrustedIssuer) client() *http.Client {
 	if t.Client != nil {
 		return t.Client
@@ -98,9 +102,9 @@ func (t *TrustedIssuer) maxDocumentSize() int64 {
 
 // ValidateSubjectToken implements SubjectTokenValidator.
 func (t *TrustedIssuer) ValidateSubjectToken(ctx context.Context, token string) (map[string]any, error) {
-	// Read the issuer without verifying, so a token for another issuer
-	// costs no network round trip; the verified claims are read again
-	// after the signature check.
+	// Parse without verification to check that the issuer matches. This
+	// way, a token for another issuer costs us no network round trip. We
+	// read the claims again after the signature check.
 	unverified, _, err := jwt.NewParser(jwt.WithoutClaimsValidation()).ParseUnverified(token, jwt.MapClaims{})
 	if err != nil {
 		return nil, fmt.Errorf("parsing token: %w", err)
@@ -123,7 +127,7 @@ func (t *TrustedIssuer) ValidateSubjectToken(ctx context.Context, token string) 
 		return claims, nil
 	}
 
-	// The issuer may have rotated: refresh once per cache window and retry.
+	// Key rotation: force refresh and retry, but only once per cache window
 	keys, refreshed, rerr := t.refreshKeys(ctx)
 	if rerr != nil {
 		return nil, fmt.Errorf("refreshing keys for %s: %w", t.Issuer, rerr)
@@ -148,8 +152,9 @@ func (t *TrustedIssuer) cachedKeys(ctx context.Context) ([]crypto.PublicKey, err
 	return keys, nil
 }
 
-// refreshKeys forces a fetch unless one was already forced in this cache
-// window, so a flood of bad tokens cannot turn into a flood of fetches.
+// refreshKeys forces a fetch, unless we already forced one in this cache
+// window. This is what keeps a flood of bad tokens from turning into a
+// flood of fetches.
 func (t *TrustedIssuer) refreshKeys(ctx context.Context) ([]crypto.PublicKey, bool, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -177,8 +182,8 @@ func (t *TrustedIssuer) fetchKeys(ctx context.Context) ([]crypto.PublicKey, erro
 		return nil, fmt.Errorf("discovery: %w", err)
 	}
 	if doc.Issuer != t.Issuer {
-		// OpenID Connect Discovery §4.3: the document must name the issuer
-		// it was fetched for.
+		// The document must name the issuer it was fetched for (OpenID
+		// Connect Discovery §4.3).
 		return nil, fmt.Errorf("discovery: document issuer %q is not %q", doc.Issuer, t.Issuer)
 	}
 	if doc.JWKSURI == "" {
@@ -218,8 +223,9 @@ func (t *TrustedIssuer) fetch(ctx context.Context, url string) ([]byte, error) {
 
 var errNoKeys = errors.New("no public keys")
 
-// verifyJWT verifies token against each key, pinning the signing method
-// to the key's type so that a token cannot choose its own algorithm.
+// verifyJWT verifies the token against each key in turn. We pin the
+// signing method to the key's type, so that a token can't choose its own
+// algorithm.
 func verifyJWT(token string, keys []crypto.PublicKey, opts ...jwt.ParserOption) (map[string]any, error) {
 	if len(keys) == 0 {
 		return nil, errNoKeys

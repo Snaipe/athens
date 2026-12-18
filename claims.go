@@ -16,9 +16,9 @@ var scopeClaims = map[string][]string{
 	"address": {"address"},
 }
 
-// filterClaims keeps the claims the scope releases. It is also the guard
-// that keeps upstream iss, sub, aud and exp out of Athens' own tokens:
-// only the names in scopeClaims pass.
+// filterClaims keeps the claims that the scope releases. This is also
+// what keeps an upstream provider's iss, sub, aud and exp out of our own
+// tokens, since only the names in scopeClaims pass.
 func filterClaims(claims map[string]any, scopes []string) map[string]any {
 	result := map[string]any{}
 	for _, scope := range scopes {
@@ -31,14 +31,14 @@ func filterClaims(claims map[string]any, scopes []string) map[string]any {
 	return result
 }
 
-// reservedClaims are set by Athens or the minter and are never taken
-// from a client's request.
+// reservedClaims are set by us or by the minter, and never taken from a
+// client's request.
 var reservedClaims = map[string]bool{
 	"jti": true, "sub": true, "aud": true, "iss": true, "exp": true, "iat": true,
 	"nbf": true, "scope": true, "nonce": true, "client_id": true, ClaimTokenUse: true,
 }
 
-// tokenInfo is what Athens reads back out of a validated token.
+// tokenInfo is what we read back out of a validated token.
 type tokenInfo struct {
 	TokenID  string
 	Subject  string
@@ -59,8 +59,9 @@ func extractTokenInfo(claims map[string]any) tokenInfo {
 	case string:
 		t.Audience = aud
 	case []any:
-		// Foreign tokens often carry aud as an array; a single-element
-		// array is the common case and the only one with one answer.
+		// Foreign tokens often carry aud as an array. We only handle the
+		// single-element case, which is the common one and the only one
+		// with a single answer.
 		if len(aud) == 1 {
 			t.Audience, _ = aud[0].(string)
 		}
@@ -83,7 +84,8 @@ func joinScope(v any) string {
 }
 
 // extractScope reads a scope claim in any of the shapes a minter may
-// round-trip it: a string slice, a JSON array, or a space-separated string.
+// round-trip it in (a string slice, a JSON array, or a space-separated
+// string).
 func extractScope(v any) []string {
 	switch s := v.(type) {
 	case []string:

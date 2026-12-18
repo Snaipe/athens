@@ -27,88 +27,92 @@ import (
 	"snai.pe/go-htutil"
 )
 
-// Lifetimes of the short-lived artefacts of the authorization flow. The
-// pending session covers a round trip through the upstream provider,
-// which may involve a human; the code is redeemed by software right after
-// the callback and RFC 6749 §4.1.2 recommends at most 10 minutes.
+// Lifetimes of the short-lived state of the authorization flow. The
+// pending session has to survive a round trip through the upstream
+// provider, which may involve a human. The code is redeemed by software
+// right after the callback, and RFC 6749 §4.1.2 recommends at most 10
+// minutes for it.
 const (
 	pendingAuthLifetime = 10 * time.Minute
 	authCodeLifetime    = 5 * time.Minute
 )
 
-// DefaultReadHeaderTimeout is set on Server.HTTPServer by Serve when the
-// caller left it zero, because a zero value means no limit and one slow
-// client per connection can then hold it open forever.
+// DefaultReadHeaderTimeout is what Serve sets on Server.HTTPServer if the
+// caller left it zero. This is because a zero value means no limit, and
+// one slow client per connection could then hold it open forever.
 const DefaultReadHeaderTimeout = 10 * time.Second
 
-// Server is an OAuth 2.0 and OpenID Connect authorization server. Every
-// field except Logger, Policy, IDTokens, RefreshTokens, ExchangeValidator,
-// ExchangeGuard, UserInfo and DeviceVerificationURI is required.
+// Server is an OAuth 2.0 and OpenID Connect authorization server. Fill in
+// its fields and call Handler or Serve. The fields marked optional may be
+// left empty; the others are required.
 //
 // The handler serves its endpoints at absolute paths (/authorize,
-// /oauth/token, ...) relative to the mux it is mounted on. OpenIDConfig.
-// Issuer must be the public URL at which those paths are reachable; mount
-// behind http.StripPrefix when Issuer has a path.
+// /oauth/token, ...) relative to the mux it is mounted on.
+// OpenIDConfig.Issuer must be the public URL at which those paths are
+// reachable. If Issuer has a path, mount the handler behind
+// http.StripPrefix.
 type Server struct {
-	// HTTPServer is the server Serve runs. Set its timeouts; Serve fills in
-	// ReadHeaderTimeout with DefaultReadHeaderTimeout when it is zero.
+	// HTTPServer is the server that Serve runs. Set its timeouts; Serve
+	// only fills in ReadHeaderTimeout (with DefaultReadHeaderTimeout) if
+	// it is zero.
 	HTTPServer http.Server
-	// OpenIDConfig is the discovery document. Issuer is required; endpoint
-	// URLs left empty are derived from it.
+	// OpenIDConfig is the discovery document. Issuer is required; we derive
+	// the endpoint URLs left empty from it.
 	OpenIDConfig OpenIDConfiguration
-	// Logger receives one line per request and the cause of every server
-	// error. Nil means slog.Default.
+	// Logger gets one line per request, and the cause of every server
+	// error. Optional; defaults to slog.Default.
 	Logger *slog.Logger
 
 	// Connectors are the upstream identity providers users log in with.
 	Connectors []ConnectorConfig
-	// Clients looks up registered clients. When it also implements
-	// ClientRegistrar, the RFC 7591/7592 registration endpoints are served.
+	// Clients looks up registered clients. If it also implements
+	// ClientRegistrar, we serve the RFC 7591/7592 registration endpoints.
 	Clients ClientStore
-	// Policy decides what each client may do. Nil means DefaultPolicy.
+	// Policy decides what each client may do. Optional; defaults to
+	// DefaultPolicy.
 	Policy Policy
 
 	// AccessTokens mints access tokens. Use RoutingMinter to issue
 	// different formats to different audiences.
 	AccessTokens TokenMinter
-	// IDTokens mints ID tokens when the "openid" scope is granted. Nil
-	// disables ID tokens. It must produce JWTs.
+	// IDTokens mints ID tokens when the "openid" scope is granted. It must
+	// produce JWTs. Optional; nil disables ID tokens.
 	IDTokens TokenMinter
-	// RefreshTokens mints refresh tokens when the "offline_access" scope is
-	// granted. Nil disables refresh tokens.
+	// RefreshTokens mints refresh tokens when the "offline_access" scope
+	// is granted. Optional; nil disables refresh tokens.
 	RefreshTokens TokenMinter
-	// Validator parses and verifies this server's own tokens, of every
-	// role and format, for the refresh grant, userinfo, introspection and
-	// revocation. The token's role is read from its token_use claim, so
-	// one validator serves all three roles. Nil means the minters above
-	// that implement TokenValidator, tried in order. Set it when tokens of
-	// a format you no longer mint are still in flight, or when more
-	// formats must be accepted than are minted: MultiValidator chains
-	// validators. When it implements TokenRevoker, revocation at the
-	// source goes through it.
+	// Validator validates our own tokens, whatever their role or format,
+	// for the refresh grant, userinfo, introspection and revocation. One
+	// validator serves all roles, because the role is read from the
+	// token_use claim. Optional; defaults to the minters above that
+	// implement TokenValidator, tried in order.
+	//
+	// Set this when you need to accept more formats than you mint, e.g.
+	// when tokens of a format you stopped minting are still in flight.
+	// MultiValidator chains validators. If the validator implements
+	// TokenRevoker, revocation at the source goes through it.
 	Validator TokenValidator
 
-	// ExchangeValidator verifies the subject tokens of the token exchange
-	// grant (RFC 8693). Nil disables the grant.
+	// ExchangeValidator validates the subject tokens of the token exchange
+	// grant (RFC 8693). Optional; nil disables the grant.
 	ExchangeValidator SubjectTokenValidator
-	// ExchangeGuard adds token-format checks to the exchange. Nil means
-	// the requested scope must be a subset of the subject token's.
+	// ExchangeGuard adds token-format checks to the exchange. Optional.
 	ExchangeGuard ExchangeGuard
-	// ExchangeClaims names form parameters of a token exchange request
-	// that are copied into the issued token's claims, for minters that
-	// route or embed them. Reserved claim names are never copied.
+	// ExchangeClaims names the form parameters of a token exchange request
+	// that we copy into the issued token's claims, for minters that route
+	// on them or embed them. Reserved claim names are never copied.
 	ExchangeClaims []string
 
-	// UserInfo overrides the userinfo endpoint. Nil serves the user's
-	// stored claims filtered by scope.
+	// UserInfo overrides the userinfo endpoint. Optional; by default we
+	// serve the user's stored claims, filtered by scope.
 	UserInfo UserInfoProvider
-	// Keys supplies signing keys and the JWKS.
+	// Keys supplies the signing keys and the JWKS.
 	Keys KeyManager
 	// Store persists codes, sessions, token status and users.
 	Store Store
 	// DeviceVerificationURI is the application's page where a user enters
-	// a device user code (RFC 8628 §3.2). The device flow is served only
-	// when it is set and Store implements DeviceCodeStore.
+	// a device user code (RFC 8628 §3.2). Optional; the device flow is
+	// only served if it is set and Store implements DeviceCodeStore.
 	DeviceVerificationURI string
 }
 
@@ -131,9 +135,9 @@ func (s *Server) deviceStore() (DeviceCodeStore, bool) {
 	return dcs, ok && s.DeviceVerificationURI != ""
 }
 
-// callbackURL is where upstream providers redirect to. It is derived from
-// the issuer rather than the request's Host header, which a proxy rewrites
-// and a client controls.
+// callbackURL is where upstream providers redirect to. We derive it from
+// the issuer rather than from the Host header, because a proxy rewrites
+// that header and a client controls it.
 func (s *Server) callbackURL() string {
 	return s.OpenIDConfig.Issuer + "/callback"
 }
@@ -164,7 +168,8 @@ type handlerFunc func(http.ResponseWriter, *http.Request) error
 
 type ctypeKey struct{}
 
-// contentType is the media type negotiated for the response, or JSON.
+// contentType returns the media type negotiated for the response, or
+// JSON if there was no negotiation.
 func contentType(req *http.Request) string {
 	if t, ok := req.Context().Value(ctypeKey{}).(string); ok && t != "" {
 		return t
@@ -179,7 +184,7 @@ func writeJSON(resp http.ResponseWriter, req *http.Request, status int, v any) e
 }
 
 // writeSensitiveJSON is writeJSON for responses carrying tokens or user
-// data, which no cache may keep (RFC 6749 §5.1, RFC 6750 §5.3).
+// data. No cache may keep those (RFC 6749 §5.1, RFC 6750 §5.3).
 func writeSensitiveJSON(resp http.ResponseWriter, req *http.Request, status int, v any) error {
 	resp.Header().Set("Cache-Control", "no-store")
 	resp.Header().Set("Pragma", "no-cache")
@@ -196,9 +201,9 @@ func (s *statusSniffer) WriteHeader(code int) {
 	s.ResponseWriter.WriteHeader(code)
 }
 
-// handleErr turns a handler's error into the response and reports what
-// was logged. Clients get the OAuth error body or a redirect; the cause
-// of a server error stays in the log.
+// handleErr turns a handler's error into the response. Clients get the
+// OAuth error body or a redirect; the cause of a server error only goes
+// to the log.
 func (s *Server) handleErr(resp http.ResponseWriter, req *http.Request, err error) {
 	var oerr *Error
 	var rerr *redirectError
@@ -249,9 +254,10 @@ func (s *Server) logRequest(req *http.Request, status int, duration time.Duratio
 	s.logger().Log(req.Context(), level, "request", attrs...)
 }
 
-// wrap turns a handlerFunc into an http.HandlerFunc that logs once and
-// maps errors to responses. offers are the media types the endpoint can
-// produce; empty means the endpoint does not negotiate (redirects).
+// wrap turns a handlerFunc into an http.HandlerFunc that logs the request
+// once and maps errors to responses. offers are the media types the
+// endpoint can produce. Endpoints that only redirect pass none, and don't
+// negotiate.
 func (s *Server) wrap(next handlerFunc, offers ...string) http.HandlerFunc {
 	return func(resp http.ResponseWriter, req *http.Request) {
 		rw := statusSniffer{ResponseWriter: resp, Status: http.StatusOK}
@@ -276,7 +282,7 @@ func (s *Server) wrap(next handlerFunc, offers ...string) http.HandlerFunc {
 }
 
 // Handler returns an http.Handler with all OAuth/OIDC routes registered.
-// Use it to mount Athens on an existing mux or listener.
+// Use this to mount Athens on an existing mux or listener.
 func (s *Server) Handler() http.Handler {
 	const (
 		jsonType   = "application/json"
@@ -308,9 +314,9 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-// Serve runs HTTPServer on l with Handler as its handler. It sets
-// ReadHeaderTimeout to DefaultReadHeaderTimeout when it is zero; the
-// other timeouts are the caller's to choose.
+// Serve runs HTTPServer on l with Handler as its handler. If
+// ReadHeaderTimeout is zero, we set it to DefaultReadHeaderTimeout. The
+// other timeouts are left for the caller to choose.
 func (s *Server) Serve(l net.Listener) error {
 	s.HTTPServer.Handler = s.Handler()
 	if s.HTTPServer.ReadHeaderTimeout == 0 {
@@ -343,7 +349,8 @@ func (s *Server) authorize(ctx context.Context, req *GrantRequest) error {
 	return &Error{Code: UnauthorizedClient, Description: err.Error()}
 }
 
-// validator is Validator, or the minters that can validate, each once.
+// validator returns Validator if set, and otherwise a chain of the
+// minters that can validate, each once.
 func (s *Server) validator() TokenValidator {
 	if s.Validator != nil {
 		return s.Validator
@@ -354,8 +361,9 @@ func (s *Server) validator() TokenValidator {
 		if !ok {
 			continue
 		}
-		// Not a map lookup: a minter may hold maps or slices (RoutingMinter)
-		// and hashing it would panic. Pointer identity is what repeats here.
+		// We can't use a map to dedupe here: a minter may hold maps or
+		// slices (RoutingMinter does), and hashing it would panic. What
+		// repeats in practice is the same pointer anyway.
 		if slices.ContainsFunc(chain, func(seen TokenValidator) bool { return sameValidator(seen, v) }) {
 			continue
 		}
@@ -372,7 +380,7 @@ func sameValidator(a, b TokenValidator) bool {
 	return ra.Type() == rb.Type() && ra.Type().Comparable() && a == b
 }
 
-// validateAny verifies one of this server's own tokens of any role; the
+// validateAny validates one of our own tokens, whatever its role. The
 // caller decides which roles it accepts from tokenInfo.Use.
 func (s *Server) validateAny(ctx context.Context, token string) (tokenInfo, map[string]any, error) {
 	pubs, err := s.Keys.PublicKeys(ctx)
@@ -390,10 +398,11 @@ func (s *Server) validateAny(ctx context.Context, token string) (tokenInfo, map[
 	return extractTokenInfo(claims), claims, nil
 }
 
-// validate verifies one of this server's own tokens and checks that it was
-// minted for the given use: an ID token is not an access token, and an
-// access token is not a refresh token. It does not consult revocation;
-// see checkRevoked.
+// validate validates one of our own tokens and checks that it was minted
+// for the given use, so that an ID token can't pass as an access token,
+// nor an access token as a refresh token.
+//
+// Note that this does not check revocation; see checkRevoked.
 func (s *Server) validate(ctx context.Context, use string, token string) (tokenInfo, map[string]any, error) {
 	info, claims, err := s.validateAny(ctx, token)
 	if err != nil {
@@ -405,8 +414,8 @@ func (s *Server) validate(ctx context.Context, use string, token string) (tokenI
 	return info, claims, nil
 }
 
-// checkRevoked refuses the token when it is revoked, and also when the
-// store cannot say: a revocation check never fails open.
+// checkRevoked refuses the token if it was revoked. It also refuses it
+// if the store can't tell us; a revocation check must never fail open.
 func (s *Server) checkRevoked(ctx context.Context, info tokenInfo) error {
 	if info.TokenID == "" {
 		return nil
@@ -421,13 +430,14 @@ func (s *Server) checkRevoked(ctx context.Context, info tokenInfo) error {
 	return nil
 }
 
-// authenticateClient identifies the client of a token, device,
-// revocation or introspection request, honouring the client's registered
-// authentication method.
+// authenticateClient identifies the client making a token, device,
+// revocation or introspection request, using the authentication method
+// the client registered with.
 func (s *Server) authenticateClient(req *http.Request) (*Client, error) {
 	basicID, basicSecret, viaBasic := req.BasicAuth()
 	if viaBasic {
-		// RFC 6749 §2.3.1: both values are form-url-encoded before Basic.
+		// Both values are form-url-encoded before going through Basic
+		// (RFC 6749 §2.3.1).
 		if id, err := url.QueryUnescape(basicID); err == nil {
 			basicID = id
 		}
@@ -589,8 +599,9 @@ func (s *Server) handleAuthorize(resp http.ResponseWriter, req *http.Request) er
 		codeChallengeMethod = req.Form.Get("code_challenge_method")
 	)
 
-	// Errors before the redirect URI is validated are answered directly
-	// (RFC 6749 §4.1.2.1); after it, they are sent to the client.
+	// Until we have validated the redirect URI, errors are answered
+	// directly. After that, they are sent to the client (RFC 6749
+	// §4.1.2.1).
 	client, err := s.Clients.GetClient(req.Context(), clientID)
 	if err != nil {
 		return &Error{Code: InvalidRequest, Description: "unknown client", Cause: err}
@@ -669,8 +680,9 @@ func (s *Server) handleAuthorize(resp http.ResponseWriter, req *http.Request) er
 	return nil
 }
 
-// upstreamErrorCodes are the codes an upstream provider may legitimately
-// hand back and that we relay as-is; anything else becomes access_denied.
+// upstreamErrorCodes are the error codes an upstream provider may
+// legitimately hand back to us, and that we relay as-is. Anything else
+// becomes access_denied.
 var upstreamErrorCodes = map[ErrorCode]bool{
 	InvalidRequest: true, UnauthorizedClient: true, AccessDenied: true,
 	UnsupportedResponseType: true, InvalidScope: true, ServerError: true,
@@ -689,8 +701,8 @@ func (s *Server) getCallback(resp http.ResponseWriter, req *http.Request) error 
 
 	redirect, err := url.Parse(pending.RedirectURI)
 	if err != nil {
-		// Validated against the registration at /authorize; a parse failure
-		// here means the store altered it.
+		// We validated this URI against the registration at /authorize, so
+		// if it doesn't parse now, the store altered it.
 		return serverError(fmt.Errorf("stored redirect URI %q: %w", pending.RedirectURI, err))
 	}
 	fail := func(code ErrorCode, desc string, cause error) error {
@@ -774,8 +786,8 @@ func (s *Server) getUserInfo(resp http.ResponseWriter, req *http.Request) error 
 		return err
 	}
 	if info.Subject == info.ClientID {
-		// A client credentials token names no user; its subject is the
-		// client (RFC 9068 §2.2), and that is all there is to say.
+		// Client credentials tokens have no user; their subject is the
+		// client (RFC 9068 §2.2), and that's all there is to say about them.
 		return writeSensitiveJSON(resp, req, http.StatusOK, map[string]any{"sub": info.Subject})
 	}
 
@@ -796,9 +808,9 @@ func (s *Server) getUserInfo(resp http.ResponseWriter, req *http.Request) error 
 	return writeSensitiveJSON(resp, req, http.StatusOK, claims)
 }
 
-// postRevoke implements RFC 7009. A token that is unknown or already
-// invalid yields 200 like a successful revocation; a token that belongs
-// to another client is refused.
+// postRevoke implements RFC 7009. Revoking a token we don't know, or that
+// is already invalid, answers 200 like a successful revocation would. We
+// do refuse tokens that belong to another client, though.
 func (s *Server) postRevoke(resp http.ResponseWriter, req *http.Request) error {
 	if err := req.ParseForm(); err != nil {
 		return &Error{Code: InvalidRequest, Description: "malformed request body", Cause: err}
@@ -818,7 +830,7 @@ func (s *Server) postRevoke(resp http.ResponseWriter, req *http.Request) error {
 		resp.WriteHeader(http.StatusOK)
 		return nil
 	}
-	// RFC 7009 §2.1: a token issued to another client is refused.
+	// Tokens issued to another client are refused (RFC 7009 §2.1).
 	if info.ClientID != client.ID {
 		return &Error{Code: UnauthorizedClient, Description: "token was not issued to this client"}
 	}
@@ -835,9 +847,9 @@ func (s *Server) postRevoke(resp http.ResponseWriter, req *http.Request) error {
 	return nil
 }
 
-// revokeAtSource asks the validator, or failing that the minter of the
-// token's role, to invalidate the token itself, for formats that can
-// (opaque tokens).
+// revokeAtSource asks the validator (or, failing that, the minter for the
+// token's role) to invalidate the token itself. Only some formats can do
+// this, e.g. opaque tokens.
 func (s *Server) revokeAtSource(ctx context.Context, use string, token string) error {
 	revoker, ok := s.validator().(TokenRevoker)
 	if !ok {
@@ -858,8 +870,9 @@ func (s *Server) revokeAtSource(ctx context.Context, use string, token string) e
 	if err != nil && !IsUnknownToken(err) {
 		return fmt.Errorf("revoking %s token at source: %w", use, err)
 	}
-	// Unknown at the source means there is nothing left to invalidate:
-	// the format has no source state, or the record is already gone.
+	// If the source doesn't know the token, there's nothing left to
+	// invalidate: either the format has no state at the source, or the
+	// record is already gone.
 	return nil
 }
 
@@ -917,9 +930,9 @@ func (s *Server) postIntrospect(resp http.ResponseWriter, req *http.Request) err
 	})
 }
 
-// Device flow timings (RFC 8628 §3.2): the code lives long enough for a
-// person to type it on another device; the interval keeps a fleet of
-// devices from hammering the token endpoint.
+// Device flow timings (RFC 8628 §3.2). The code has to live long enough
+// for a person to type it on another device, and the interval keeps a
+// fleet of devices from hammering the token endpoint.
 const (
 	deviceCodeLifetime = 10 * time.Minute
 	devicePollInterval = 5 * time.Second
@@ -995,8 +1008,8 @@ type registrationResponse struct {
 	ClientName              string   `json:"client_name,omitempty"`
 }
 
-// registrationBodyLimit bounds a registration document; real ones are a
-// few hundred bytes of URIs and names.
+// registrationBodyLimit bounds the size of a registration document. Real
+// ones are a few hundred bytes of URIs and names.
 const registrationBodyLimit = 64 << 10
 
 func (s *Server) clientRegistration(client *Client, issuedAt int64) *registrationResponse {
@@ -1023,8 +1036,8 @@ func decodeMetadata(resp http.ResponseWriter, req *http.Request) (*ClientMetadat
 	if len(meta.RedirectURIs) == 0 {
 		return nil, &Error{Code: InvalidRedirectURI, Description: "redirect_uris required"}
 	}
-	// RFC 6749 §3.1.2: absolute, no fragment. Custom schemes stay allowed
-	// for native apps (RFC 8252).
+	// Redirect URIs must be absolute and have no fragment (RFC 6749
+	// §3.1.2). Custom schemes stay allowed, for native apps (RFC 8252).
 	for _, raw := range meta.RedirectURIs {
 		u, err := url.Parse(raw)
 		if err != nil || !u.IsAbs() || u.Fragment != "" || u.RawFragment != "" {
@@ -1088,7 +1101,8 @@ func (s *Server) putClient(resp http.ResponseWriter, req *http.Request) error {
 		return err
 	}
 	if meta.ClientID != "" && meta.ClientID != client.ID {
-		// RFC 7592 §2.2: the body may name the client, and must agree.
+		// The body may name the client, in which case it must agree with
+		// the path (RFC 7592 §2.2).
 		return &Error{Code: InvalidRequest, Description: "client_id in body does not match the registration"}
 	}
 	updated, err := registrar.UpdateClient(req.Context(), client.ID, meta)
@@ -1115,8 +1129,9 @@ func (s *Server) deleteClient(resp http.ResponseWriter, req *http.Request) error
 	return nil
 }
 
-// bearerToken returns the token of an Authorization: Bearer header, or
-// "". The scheme is case-insensitive (RFC 9110 §11.1).
+// bearerToken returns the token of an Authorization: Bearer header, or ""
+// if there is none. Note that the scheme is case-insensitive (RFC 9110
+// §11.1).
 func bearerToken(req *http.Request) string {
 	scheme, token, ok := strings.Cut(req.Header.Get("Authorization"), " ")
 	if !ok || !strings.EqualFold(scheme, "Bearer") {

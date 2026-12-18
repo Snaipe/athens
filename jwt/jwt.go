@@ -4,8 +4,7 @@
 // found in the LICENSE file.
 
 // Package jwt mints and validates JSON Web Tokens (RFC 7519) signed with
-// the server's current key. It uses only standard library types in its
-// API so that it can serve as a model for minters in other modules.
+// the server's current key.
 package jwt
 
 import (
@@ -21,6 +20,7 @@ import (
 	"time"
 
 	gojwt "github.com/golang-jwt/jwt/v5"
+
 	"snai.pe/athens"
 )
 
@@ -33,8 +33,8 @@ const TokenTypeURI = "urn:ietf:params:oauth:token-type:jwt"
 
 // Config configures a Minter.
 type Config struct {
-	// Issuer is written as the iss claim and required of every token
-	// validated.
+	// Issuer is written as the iss claim, and required of every token we
+	// validate.
 	Issuer string
 	// TTL is the token lifetime. Defaults to DefaultTTL.
 	TTL time.Duration
@@ -56,8 +56,8 @@ func New(cfg Config) *Minter {
 // TokenTypeURI reports TokenTypeURI.
 func (m *Minter) TokenTypeURI() string { return TokenTypeURI }
 
-// Mint signs claims with key, adding iss, iat and exp and the kid header.
-// The caller's claims cannot override those three.
+// Mint signs the claims with key, adding iss, iat, exp and the kid header.
+// The caller's claims can't override those three.
 func (m *Minter) Mint(_ context.Context, kid string, key crypto.Signer, _ string, claims map[string]any) (string, time.Duration, error) {
 	now := time.Now()
 	jwtClaims := make(gojwt.MapClaims, len(claims)+3)
@@ -83,13 +83,15 @@ func (m *Minter) Mint(_ context.Context, kid string, key crypto.Signer, _ string
 	return signed, m.cfg.TTL, nil
 }
 
-// Validate verifies the token with the key its kid header names, or with
-// each key in turn when it names none, requiring the configured issuer,
-// an expiry, and the signing algorithm of the key.
+// Validate verifies the token with the key named by its kid header, or
+// with each key in turn if it names none. The token must carry the
+// configured issuer and an expiry, and be signed with the algorithm that
+// matches the key.
 func (m *Minter) Validate(_ context.Context, keys map[string]crypto.PublicKey, token string) (map[string]any, error) {
 	unverified, _, err := gojwt.NewParser().ParseUnverified(token, gojwt.MapClaims{})
 	if err != nil {
-		// Not a JWT at all: another format's token, not a bad one of ours.
+		// This isn't a JWT at all, so it's another format's token rather
+		// than a bad one of ours.
 		return nil, athens.UnknownToken(err)
 	}
 	if len(keys) == 0 {

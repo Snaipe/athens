@@ -4,13 +4,13 @@
 // found in the LICENSE file.
 
 // Package athens is a framework for building OpenID Connect and OAuth 2.0
-// authorization servers. It implements the protocol endpoints and leaves
-// every deployment decision to the application: where users come from
-// (Connector), what tokens look like (TokenMinter), which clients may do
-// what (Policy), how keys rotate (KeyManager) and where state lives
-// (Store).
+// authorization servers. We implement the protocol endpoints, and leave
+// everything that depends on the deployment to the application: where
+// users come from (Connector), what tokens look like (TokenMinter), which
+// clients may do what (Policy), how keys rotate (KeyManager) and where
+// state lives (Store).
 //
-// A Server is a plain struct. Fill in its fields and call Handler or Serve.
+// Server is a plain struct. Fill in its fields and call Handler or Serve.
 package athens
 
 import (
@@ -22,26 +22,25 @@ import (
 	"time"
 )
 
-// ConnectorConfig associates a connector with the display metadata the
-// application's login page needs.
+// ConnectorConfig associates a connector with display metadata for
+// the login page.
 type ConnectorConfig struct {
-	// ID is the value a client passes as the "connection" parameter of
-	// the authorization request to select this connector.
+	// ID is what clients pass as the "connection" parameter of the
+	// authorization request to pick this connector.
 	ID string
 	// Name is a human-readable label for the login page.
 	Name string
 	// Icon is an optional icon URL for the login page.
-	Icon string
-	// Connector authenticates users against the upstream provider.
+	Icon      string
 	Connector Connector
 }
 
 // Connector authenticates users via an external identity provider.
-// Implementations use only standard library types so that connector
-// modules need not depend on Athens.
+// Implementations use only basic types so that connector sub-modules
+// need not depend on Athens.
 type Connector interface {
 	// AuthURL returns the URL to redirect the user to for authentication.
-	// callbackURL is Athens' callback endpoint; the upstream provider must
+	// callbackURL is Athens' callback endpoint; the upstream provider should
 	// redirect back to it. state is an opaque token that must be forwarded
 	// as the "state" parameter in the upstream authorization request.
 	// The connector uses its own configured scopes for the upstream request;
@@ -49,8 +48,8 @@ type Connector interface {
 	AuthURL(callbackURL string, state string) (string, error)
 
 	// Exchange trades an authorization code from the upstream provider for
-	// a user identity. It returns the upstream subject identifier and a
-	// claims map. callbackURL must match the value used in AuthURL.
+	// a user identity. It returns the subject identifier and a claims map.
+	// callbackURL must match the value used in AuthURL.
 	Exchange(ctx context.Context, callbackURL string, code string) (string, map[string]any, error)
 }
 
@@ -71,10 +70,12 @@ const (
 	GrantTokenExchange     = "urn:ietf:params:oauth:grant-type:token-exchange"
 )
 
-// ClaimTokenUse is the claim Athens adds to every token it mints to record
-// the token's role, so that an ID token cannot be presented as an access
-// token or an access token as a refresh token. Minters must round-trip it
-// like any other claim; a minter that drops it fails validation closed.
+// ClaimTokenUse is the claim we add to every token we mint to record what
+// the token is for. This is what stops an ID token from being presented
+// as an access token, or an access token as a refresh token.
+//
+// Minters must round-trip it like any other claim. Note that a minter that
+// drops it doesn't break anything open; its tokens simply fail validation.
 const ClaimTokenUse = "token_use"
 
 // Values of the ClaimTokenUse claim.
@@ -84,64 +85,71 @@ const (
 	TokenUseRefresh = "refresh"
 )
 
-// TokenMinter produces one token from a claims map. Implementations use
-// only standard library types so that minter modules need not depend on
-// Athens.
+// TokenMinter produces a token from a claims map. Minter sub-modules
+// need not import Athens; the signature only uses basic types.
 //
-// kid identifies key in the server's JWKS; a minter whose format has a
-// key identifier (the JOSE kid header) records it so verifiers can pick
-// the right key after a rotation. tokenType is the token type URI being
-// minted: TokenTypeAccessToken, TokenTypeIDToken or TokenTypeRefreshToken
-// for the server's own issuance, or the requested_token_type of a token
-// exchange. A minter that implements TokenTyper reports the URI of what
-// it actually issued.
+// kid identifies key in the server's JWKS. Formats that have a key
+// identifier (the JOSE kid header) should record it, so that verifiers
+// can pick the right key after a rotation.
+//
+// tokenType is the token type URI being minted. For our own issuance it is
+// one of TokenTypeAccessToken, TokenTypeIDToken or TokenTypeRefreshToken;
+// for a token exchange it is the requested_token_type. Minters that issue
+// something other than what was asked for can implement TokenTyper to
+// say so.
 type TokenMinter interface {
 	Mint(ctx context.Context, kid string, key crypto.Signer, tokenType string, claims map[string]any) (token string, ttl time.Duration, err error)
 }
 
 // TokenTyper is optionally implemented by a TokenMinter to name the token
-// type URI of the tokens it issues, reported as issued_token_type in token
-// exchange responses. When absent, the requested type is reported.
+// type URI of the tokens it issues. We report it as issued_token_type in
+// token exchange responses; without it, we report the requested type.
 type TokenTyper interface {
 	TokenTypeURI() string
 }
 
-// TokenValidator parses and verifies a token previously issued by a
-// TokenMinter, returning its claims. keys are the server's current public
-// keys by key identifier, the same identifiers Mint was given; a
-// validator whose format records one selects that key and otherwise
-// tries each. Formats that need no key ignore the map.
+// TokenValidator parses and validates tokens previously issued by a
+// TokenMinter. Returns the claims map from the token.
 //
-// For a token that is not of the validator's format, or that it did not
-// issue, Validate returns an error that IsUnknownToken recognises. Any
-// other error means the token is of its format and failed verification,
-// which a chain of validators must not mistake for "try the next one".
+// keys are the server's current public keys, by the same key identifiers
+// Mint was given. Formats that record a key identifier should look up that
+// key; the others try each in turn. Formats that need no key at all ignore
+// the map.
+//
+// If the token isn't of the validator's format (or the validator didn't
+// issue it), Validate must return an error that IsUnknownToken recognises.
+// Any other error means that the token is of its format and failed to
+// verify. The distinction matters for chains of validators, which must not
+// move on to the next validator in the second case.
 type TokenValidator interface {
 	Validate(ctx context.Context, keys map[string]crypto.PublicKey, token string) (map[string]any, error)
 }
 
-// SubjectTokenValidator verifies a token issued by another server, for the
-// token exchange grant (RFC 8693). It obtains the issuer's keys itself.
+// SubjectTokenValidator validates tokens issued by another server, for
+// the token exchange grant (RFC 8693). Unlike TokenValidator, it has to
+// find the issuer's keys by itself.
 type SubjectTokenValidator interface {
 	ValidateSubjectToken(ctx context.Context, token string) (map[string]any, error)
 }
 
-// ExchangeGuard decides whether a token exchange may proceed based on
-// properties of the token format (for example, a biscuit minter rejects
-// attenuated tokens). Set it on Server.ExchangeGuard. When nil, the
-// requested scope must be a subset of the subject token's scope.
+// ExchangeGuard validates whether a token exchange should proceed, based
+// on properties of the token format (e.g. reject attenuated biscuits).
+// Set it on the Server's ExchangeGuard field.
 //
-// Client policy (which clients may exchange, for which audiences) is the
-// Policy's job, not the guard's.
+// Note that the requested scope must always be a subset of the subject
+// token's scope, guard or not, and that which clients may exchange what
+// for which audience is the Policy's job, not the guard's.
 type ExchangeGuard interface {
 	CanExchange(ctx context.Context, token string, requestedScope []string, grantedScope []string) error
 }
 
-// IsUnknownToken reports whether err, or an error it wraps, says the
-// token was not the implementation's to handle: an error with a
-// TokenUnknown method returning true. The method rather than a sentinel
-// value lets minters in other modules report it without importing
-// Athens, as net.Error reports a timeout.
+// IsUnknownToken reports whether err (or an error it wraps) says that
+// the token wasn't the implementation's to handle, i.e. whether it has a
+// TokenUnknown method that returns true.
+//
+// This is a method rather than a sentinel value so that minters in other
+// modules can report it without importing Athens, much like net.Error
+// reports a timeout.
 func IsUnknownToken(err error) bool {
 	u, ok := errors.AsType[interface {
 		error
@@ -150,9 +158,9 @@ func IsUnknownToken(err error) bool {
 	return ok && u.TokenUnknown()
 }
 
-// UnknownToken wraps err as an unknown-token error, for implementations
-// that import Athens anyway. Others declare their own error type with a
-// TokenUnknown method.
+// UnknownToken wraps err into an error that IsUnknownToken recognises.
+// Implementations that don't import Athens declare their own error type
+// with a TokenUnknown method instead.
 func UnknownToken(err error) error {
 	return unknownTokenError{err}
 }
@@ -169,21 +177,23 @@ func (e unknownTokenError) Error() string {
 func (e unknownTokenError) Unwrap() error      { return e.err }
 func (e unknownTokenError) TokenUnknown() bool { return true }
 
-// TokenRevoker is optionally implemented by minters whose tokens can be
-// invalidated at the source (the opaque minter deletes the record). Athens
-// calls it when a refresh token is rotated or revoked.
+// TokenRevoker is optionally implemented by minters that support
+// revocation (e.g. the opaque minter). Athens calls this during
+// refresh token rotation to invalidate the old token.
 type TokenRevoker interface {
-	// Revoke invalidates the token at the source. For a token the
-	// implementation did not issue or has already deleted it returns an
+	// Revoke invalidates the token at the source. If the implementation
+	// didn't issue the token, or already deleted it, it must return an
 	// error that IsUnknownToken recognises.
 	Revoke(ctx context.Context, token string) error
 }
 
-// MultiValidator tries each validator in order and returns the first
-// successful result. When every member reports the token as not its own,
-// so does the returned error; when a member recognised the token and
-// refused it, that refusal is the error. It revokes through the member
-// that issued the token.
+// MultiValidator tries each validator in order, returning the first
+// successful result.
+//
+// If every validator says the token isn't theirs, so does the returned
+// error. If one of them recognised the token but refused it, we return
+// that refusal instead. Revocation goes to whichever validator issued the
+// token.
 type MultiValidator []TokenValidator
 
 // Validate implements TokenValidator.
@@ -209,8 +219,8 @@ func (mv MultiValidator) Validate(ctx context.Context, keys map[string]crypto.Pu
 	return nil, UnknownToken(errors.Join(unknown...))
 }
 
-// Revoke implements TokenRevoker: the first member that knows the token
-// revokes it. When none does, the error says the token is unknown.
+// Revoke implements TokenRevoker. The first validator that knows the
+// token revokes it.
 func (mv MultiValidator) Revoke(ctx context.Context, token string) error {
 	var errs []error
 	for _, v := range mv {
@@ -237,15 +247,15 @@ type ClaimRoute struct {
 	URI   string
 }
 
-// RoutingMinter dispatches to different minters by requested token type
-// URI or by the presence of specific claims, so that one server can hand
-// out JWTs to one audience and biscuits to another.
+// RoutingMinter dispatches to different minters based on the requested
+// token type URI or the presence of specific claims. This is how one
+// server can hand out JWTs to one audience and biscuits to another.
 //
 // Routing order:
 //  1. If tokenType matches a key in URIs, use that minter.
-//  2. Otherwise, the first ClaimRoute whose claim is present selects the
-//     minter registered under its URI.
-//  3. Otherwise, Default.
+//  2. Otherwise, check claims against Claims in order; the first route
+//     whose claim is present maps to a URI, which is then looked up in URIs.
+//  3. Fall back to Default.
 //
 // Validation tries every minter in URIs that implements TokenValidator,
 // then Default.
@@ -274,8 +284,8 @@ func (m RoutingMinter) Mint(ctx context.Context, kid string, key crypto.Signer, 
 	return "", 0, fmt.Errorf("no minter for token type %q", tokenType)
 }
 
-// Validate implements TokenValidator: the minters in URIs are tried in
-// URI order, each once, then Default.
+// Validate implements TokenValidator. Minters in URIs are tried in URI
+// order, each once, then Default.
 func (m RoutingMinter) Validate(ctx context.Context, keys map[string]crypto.PublicKey, token string) (map[string]any, error) {
 	return m.validators().Validate(ctx, keys, token)
 }
@@ -312,33 +322,34 @@ func (m RoutingMinter) validators() MultiValidator {
 }
 
 // UserInfoProvider returns claims about a user for the userinfo endpoint.
-// Optional: when unset, Athens serves the user's claims from the Store
-// filtered by the token's scope.
+// Optional; if not set, Athens serves claims from the UserStore, filtered
+// by the token's scope.
 type UserInfoProvider interface {
 	UserInfo(ctx context.Context, subject string, scope []string) (map[string]any, error)
 }
 
-// Client is a registered OAuth 2.0 client. Its policy fields are enforced
-// by DefaultPolicy; a custom Policy may interpret them differently.
+// Client represents a registered OAuth 2.0 client.
+//
+// The fields describing what the client may do are enforced by
+// DefaultPolicy. Custom policies are free to interpret them differently.
 type Client struct {
 	ID string
-	// Secret is the client secret for confidential clients. How it is
-	// stored and compared is the ClientStore's decision (ValidateSecret).
+	// Secret is the client secret, for confidential clients. How it is
+	// stored and compared is up to the ClientStore (see ValidateSecret).
 	Secret string
-	// RegistrationToken is the RFC 7592 registration access token that
-	// lets the client manage its own registration. Empty disables
-	// self-management. It is compared in constant time against the
-	// bearer token presented on the registration endpoint.
+	// RegistrationToken is the RFC 7592 registration access token, for
+	// client self-management. Empty disables self-management.
 	RegistrationToken string
-	// RedirectURIs are the exact redirect URIs the client may use.
+	// RedirectURIs are the redirect URIs the client may use. We match
+	// them exactly.
 	RedirectURIs []string
-	// GrantTypes lists the grant_type values the client may use. Empty
-	// means authorization_code and refresh_token (the RFC 7591 default).
+	// GrantTypes are the grant_type values the client may use. If empty,
+	// authorization_code and refresh_token (the RFC 7591 default).
 	GrantTypes []string
-	// ResponseTypes lists the response_type values the client may use.
-	// Empty means "code".
+	// ResponseTypes are the response_type values the client may use. If
+	// empty, "code".
 	ResponseTypes []string
-	// Scope lists the scopes the client may request. Empty means any.
+	// Scope is the set of scopes the client may request. If empty, any.
 	Scope []string
 	// TokenEndpointAuth is the client authentication method: "none" for
 	// public clients, "client_secret_basic" or "client_secret_post".
@@ -353,25 +364,27 @@ func (c *Client) Public() bool {
 
 // ClientStore provides access to registered clients.
 type ClientStore interface {
-	// GetClient returns the client with the given ID, or an error when
-	// it does not exist.
+	// GetClient returns the client with the given ID, or an error if there
+	// is no such client.
 	GetClient(ctx context.Context, id string) (*Client, error)
-	// ValidateSecret checks a presented secret against the client's. It is
-	// only called for confidential clients. Implementations must compare
-	// in constant time and must refuse an empty secret, or a client
-	// registered without one becomes public without being marked so.
+	// ValidateSecret checks the secret a client presented against its
+	// registered one. It is only called for confidential clients.
+	//
+	// Implementations must compare in constant time, and must refuse an
+	// empty secret. Otherwise, a client registered without a secret is
+	// effectively public without having been marked so.
 	ValidateSecret(ctx context.Context, client *Client, secret string) error
 }
 
 // ClientRegistrar extends ClientStore with dynamic client registration
-// (RFC 7591) and management (RFC 7592). When Server.Clients implements it,
-// the registration endpoints are served.
+// (RFC 7591) and management (RFC 7592). The registration endpoints are
+// only served if Server.Clients implements it.
 type ClientRegistrar interface {
 	ClientStore
 	// RegisterClient creates a client from the submitted metadata.
 	// initialAccessToken is the bearer token presented with the request,
-	// or "" when none was: the registrar decides whether registration is
-	// open or requires one, and returns an *Error to refuse.
+	// or "" if there was none. Whether registration is open or needs a
+	// token is up to the registrar; it returns an *Error to refuse.
 	RegisterClient(ctx context.Context, initialAccessToken string, meta *ClientMetadata) (*Client, error)
 	UpdateClient(ctx context.Context, id string, meta *ClientMetadata) (*Client, error)
 	DeleteClient(ctx context.Context, id string) error
@@ -380,8 +393,8 @@ type ClientRegistrar interface {
 // ClientMetadata is the metadata submitted during dynamic client
 // registration (RFC 7591) and updates (RFC 7592).
 type ClientMetadata struct {
-	// ClientID is set in RFC 7592 update requests and must match the
-	// registration being updated; it is ignored on registration.
+	// ClientID is set in RFC 7592 update requests, and must match the
+	// registration being updated. It is ignored on registration.
 	ClientID                string   `json:"client_id,omitempty"`
 	RedirectURIs            []string `json:"redirect_uris"`
 	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method,omitempty"`
@@ -396,8 +409,8 @@ type ClientMetadata struct {
 	Contacts                []string `json:"contacts,omitempty"`
 }
 
-// GrantRequest describes what a client is asking for. The Policy sees it
-// before any code or token is issued.
+// GrantRequest describes what a client is asking for. We hand it to the
+// Policy before issuing any code or token.
 type GrantRequest struct {
 	Client *Client
 	// GrantType is the grant_type at the token or device endpoint, or ""
@@ -408,41 +421,42 @@ type GrantRequest struct {
 	// Scope is the scope being requested.
 	Scope []string
 	// GrantedScope is the scope of the token being presented, for the
-	// refresh_token and token exchange grants; nil otherwise. Athens has
+	// refresh_token and token exchange grants (nil otherwise). We have
 	// already checked that Scope is a subset of it.
 	GrantedScope []string
-	// Audience is the requested audience of a token exchange, "" when
+	// Audience is the requested audience of a token exchange, or "" if
 	// none was requested.
 	Audience string
 	// SubjectTokenType is the subject_token_type URI of a token exchange,
-	// "" when the client sent none.
+	// or "" if the client sent none.
 	SubjectTokenType string
 	// CodeChallengeMethod is the PKCE method of an authorization request,
-	// "" when the client sent no code_challenge.
+	// or "" if the client sent no code_challenge.
 	CodeChallengeMethod string
 	// SubjectClaims are the verified claims of the subject token of a
-	// token exchange; nil for other grants. A policy that must know which
-	// audience or issuer the subject token was for reads them here.
+	// token exchange (nil for other grants). This is where a policy looks
+	// when it needs to know who the subject token was issued to or by.
 	SubjectClaims map[string]any
 }
 
-// Policy decides what a client may do. Athens consults it at the
-// authorization endpoint and before every token issuance. Returning an
-// *Error sets the response; any other error is answered as
+// Policy decides what a client may do. We consult it at the authorization
+// endpoint and before every token issuance. Returning an *Error picks the
+// response the client gets; any other error is reported as
 // unauthorized_client.
 type Policy interface {
 	Authorize(ctx context.Context, req *GrantRequest) error
 }
 
-// DefaultPolicy is the specification-following policy Server uses when
-// Policy is nil. It enforces the Client's own fields (GrantTypes,
-// ResponseTypes, Scope, with the documented defaults for empty lists),
-// requires PKCE from public clients, allows only the client's own ID as a
-// token exchange audience and only access tokens (TokenTypeAccessToken,
-// TokenTypeJWT) as subject tokens. A deployment that must talk to a peer
-// which breaks one of these rules writes a Policy that relaxes it; the
-// rules Athens keeps regardless are the ones whose relaxation would harm
-// another party.
+// DefaultPolicy is the policy Server uses when Policy is nil. It does what
+// the specifications say: it enforces the Client's GrantTypes,
+// ResponseTypes and Scope (with the documented defaults for empty lists),
+// requires PKCE from public clients, and for token exchange only allows
+// the client's own ID as audience and access tokens as subject tokens.
+//
+// OAuth is full of peers that break one of these rules. Deployments that
+// have to talk to one write their own Policy and relax that rule. The
+// rules we keep regardless are the ones whose relaxation would harm
+// someone other than that deployment.
 type DefaultPolicy struct{}
 
 // Authorize implements Policy.
@@ -487,9 +501,8 @@ func (DefaultPolicy) Authorize(_ context.Context, req *GrantRequest) error {
 	return nil
 }
 
-// KeyManager supplies the current signing key and the public key set
-// served on the JWKS endpoint. RotatingKeyManager is the provided
-// implementation.
+// KeyManager manages signing keys. Athens provides RotatingKeyManager;
+// consumers may supply their own.
 type KeyManager interface {
 	CurrentKey(ctx context.Context) (kid string, key crypto.Signer, err error)
 	PublicKeys(ctx context.Context) ([]PublicKey, error)
@@ -513,16 +526,19 @@ type User struct {
 
 // UserStore manages user accounts. Athens calls GetOrCreateUser during
 // the callback flow; the implementation controls the merge policy
-// (for example, match by verified email across connections). The returned
-// User is read by Athens after the call returns, so an implementation
-// that keeps mutating the same value must hand out a copy.
+// (e.g. match by verified email across connections).
+//
+// Note that we read the returned User after the call returns, so an
+// implementation that keeps mutating the same value under its lock must
+// hand out a copy.
 type UserStore interface {
 	GetOrCreateUser(ctx context.Context, connection string, upstreamSubject string, claims map[string]any) (*User, error)
 	GetUser(ctx context.Context, subject string) (*User, error)
 }
 
-// Store is the backing store for Athens' internal state. Device code
-// support is optional: implement DeviceCodeStore as well to enable it.
+// Store is the backing store for Athens' internal state.
+// Device code support is optional; implement DeviceCodeStore as well to
+// enable it.
 type Store interface {
 	CodeStore
 	TokenStatusStore
@@ -547,14 +563,16 @@ type AuthCode struct {
 type CodeStore interface {
 	SaveCode(ctx context.Context, code *AuthCode) error
 	// RedeemCode returns the code and deletes it, so that a second call
-	// with the same code fails. Athens checks ExpiresAt itself, but an
-	// implementation may also drop expired codes.
+	// with the same code fails. We check ExpiresAt ourselves, but an
+	// implementation is free to drop expired codes too.
 	RedeemCode(ctx context.Context, code string) (*AuthCode, error)
 }
 
-// TokenRecord describes an issued token. An access token and the ID token
-// issued with it share one record; a refresh token has its own, so that
-// rotating it never revokes the access token still in use.
+// TokenRecord describes an issued token.
+//
+// The access token and the ID token issued with it share one record. The
+// refresh token gets its own, so that rotating it doesn't revoke the
+// access token that is still in use.
 type TokenRecord struct {
 	TokenID  string
 	Subject  string
@@ -567,14 +585,15 @@ type TokenRecord struct {
 	Revoked  bool
 }
 
-// TokenStatusStore tracks issued tokens and their revocation state. Every
-// issuance registers a record before the token is returned to the client,
-// so a token that could not be registered is never handed out.
+// TokenStatusStore tracks issued tokens and their revocation state.
+// Every token issuance registers a record before the token is returned
+// to the client, which means that a token we failed to register is never
+// handed out.
 type TokenStatusStore interface {
 	RegisterToken(ctx context.Context, record *TokenRecord) error
 	RevokeToken(ctx context.Context, tokenID string) error
-	// IsRevoked reports whether the token was revoked. An error is
-	// treated as "unknown" and the token is refused, never accepted.
+	// IsRevoked reports whether the token was revoked. If it returns an
+	// error, we refuse the token rather than assume it wasn't.
 	IsRevoked(ctx context.Context, tokenID string) (bool, error)
 }
 
@@ -610,33 +629,34 @@ type DeviceAuth struct {
 	ClientID   string
 	Scope      []string
 	ExpiresAt  time.Time
-	// Interval is the minimum polling interval in seconds the client was
+	// Interval is the polling interval, in seconds, that the client was
 	// told to respect.
 	Interval int
 	// LastPolledAt is when the client last polled the token endpoint with
-	// this device code; Athens updates it through SaveDeviceAuth.
+	// this device code. We update it through SaveDeviceAuth.
 	LastPolledAt time.Time
 	Subject      string
 	Approved     bool
 }
 
-// DeviceCodeStore persists device authorization state. Implement it on
-// your Store to enable the device code flow (RFC 8628), and set
+// DeviceCodeStore persists device authorization state. Implement this
+// on your Store to enable the device code flow (RFC 8628), and set
 // Server.DeviceVerificationURI to the page where users enter the code.
 type DeviceCodeStore interface {
 	// SaveDeviceAuth creates or replaces the record keyed by DeviceCode.
-	// It must fail when a different record already uses the same UserCode.
-	// Athens calls it on every poll to record LastPolledAt and Interval
-	// with the record it read; an approval that landed in between must
-	// survive, so implementations update those two fields rather than
-	// overwrite Approved and Subject.
+	// It must fail if a different record already uses the same UserCode.
+	//
+	// Note that we call this on every poll, with the record we just read,
+	// to update LastPolledAt and Interval. If an approval landed in
+	// between, it must survive, so implementations should update those
+	// two fields rather than overwrite Approved and Subject.
 	SaveDeviceAuth(ctx context.Context, auth *DeviceAuth) error
 	GetDeviceAuth(ctx context.Context, deviceCode string) (*DeviceAuth, error)
 	GetDeviceAuthByUserCode(ctx context.Context, userCode string) (*DeviceAuth, error)
 	// ApproveDeviceAuth is called by the application's verification page
 	// once the user has approved the code.
 	ApproveDeviceAuth(ctx context.Context, userCode string, subject string) error
-	// DeleteDeviceAuth removes the record; Athens calls it before issuing
-	// tokens so a device code is redeemed at most once.
+	// DeleteDeviceAuth removes the record. We call it before issuing
+	// tokens, so that a device code is redeemed at most once.
 	DeleteDeviceAuth(ctx context.Context, deviceCode string) error
 }

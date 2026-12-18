@@ -87,11 +87,12 @@ func (s *Server) authorizationCodeGrant(req *http.Request, client *Client) (*tok
 	})
 }
 
-// refreshTokenGrant rotates the refresh token. The presented token is
-// revoked before the new one is issued, so that two requests replaying
-// the same refresh token cannot both succeed (RFC 9700 §4.14.2); the
-// price is that a server failure during issuance leaves the client to
-// log in again, which is the lesser harm.
+// refreshTokenGrant rotates the refresh token.
+//
+// We revoke the presented token before issuing the new one, so that two
+// requests replaying the same refresh token can't both succeed (RFC 9700
+// §4.14.2). The price is that if we then fail to issue, the client has to
+// log in again. That's the lesser harm.
 func (s *Server) refreshTokenGrant(req *http.Request, client *Client) (*tokenResponse, error) {
 	if s.RefreshTokens == nil {
 		return nil, &Error{Code: UnsupportedGrantType}
@@ -110,7 +111,7 @@ func (s *Server) refreshTokenGrant(req *http.Request, client *Client) (*tokenRes
 
 	scope := info.Scope
 	if requested := splitScope(req.Form.Get("scope")); len(requested) > 0 {
-		// RFC 6749 §6: the new scope may not exceed the original grant.
+		// The new scope may not exceed the original grant (RFC 6749 §6).
 		if extra, ok := subsetOf(requested, info.Scope); !ok {
 			return nil, &Error{Code: InvalidScope, Description: fmt.Sprintf("scope %q was not granted", extra)}
 		}
@@ -133,8 +134,9 @@ func (s *Server) refreshTokenGrant(req *http.Request, client *Client) (*tokenRes
 		subject: info.Subject,
 		scope:   scope,
 		grant:   GrantRefreshToken,
-		// The new refresh token keeps the original grant, so narrowing the
-		// access token's scope never strands the client (RFC 6749 §6).
+		// The new refresh token keeps the original grant. Otherwise,
+		// narrowing the access token's scope would strand the client
+		// (RFC 6749 §6).
 		refreshScope: info.Scope,
 	})
 }
@@ -177,8 +179,8 @@ func (s *Server) deviceCodeGrant(req *http.Request, client *Client) (*tokenRespo
 		return nil, &Error{Code: ExpiredToken}
 	}
 
-	// RFC 8628 §3.5: a client polling faster than the interval is told to
-	// slow down, and the interval it must respect grows.
+	// Clients polling faster than the interval are told to slow down,
+	// and the interval they must respect grows (RFC 8628 §3.5).
 	tooSoon := !auth.LastPolledAt.IsZero() && now.Sub(auth.LastPolledAt) < time.Duration(auth.Interval)*time.Second
 	auth.LastPolledAt = now
 	if tooSoon {
@@ -197,8 +199,9 @@ func (s *Server) deviceCodeGrant(req *http.Request, client *Client) (*tokenRespo
 	if err := s.authorize(req.Context(), &GrantRequest{Client: client, GrantType: GrantDeviceCode, Scope: auth.Scope}); err != nil {
 		return nil, err
 	}
-	// Consume before issuing: if issuance then fails the device restarts
-	// the flow, whereas a code that outlives its tokens could be replayed.
+	// Consume the code before issuing. If issuance fails, the device just
+	// restarts the flow, whereas a code that outlives its tokens could be
+	// replayed.
 	if err := dcs.DeleteDeviceAuth(req.Context(), deviceCode); err != nil {
 		return nil, serverError(fmt.Errorf("consuming device code: %w", err))
 	}
@@ -229,8 +232,9 @@ func (s *Server) tokenExchangeGrant(req *http.Request, client *Client) (*tokenRe
 
 	scope := info.Scope
 	if requested := splitScope(req.Form.Get("scope")); len(requested) > 0 {
-		// RFC 8693 §2.1: the exchanged token carries no more than the subject
-		// token did. The guard adds format checks; it never replaces this.
+		// The exchanged token carries no more than the subject token did
+		// (RFC 8693 §2.1). The guard adds format checks on top of this; it
+		// never replaces it.
 		if extra, ok := subsetOf(requested, info.Scope); !ok {
 			return nil, &Error{Code: InvalidScope, Description: fmt.Sprintf("scope %q not in subject token", extra)}
 		}
@@ -263,8 +267,9 @@ func (s *Server) tokenExchangeGrant(req *http.Request, client *Client) (*tokenRe
 		requestedType = TokenTypeAccessToken
 	}
 
-	// Only the parameters the application named are carried into the
-	// token, and never under a reserved claim name.
+	// Pass through the form parameters the application asked for as
+	// claims, so minters can route on them and include them. Never under
+	// a reserved claim name, though.
 	extra := map[string]any{}
 	for _, name := range s.ExchangeClaims {
 		if v := req.Form.Get(name); v != "" && !reservedClaims[name] {
@@ -284,31 +289,32 @@ func (s *Server) tokenExchangeGrant(req *http.Request, client *Client) (*tokenRe
 	})
 }
 
-// issuance is everything issue needs to mint a token response.
+// issuance is everything that issue needs to mint a token response.
 type issuance struct {
 	client  *Client
 	subject string
 	scope   []string
 	nonce   string
 	grant   string
-	// audience overrides the client ID as the token audience.
+	// audience, if set, overrides the client ID as the token audience.
 	audience string
-	// extra claims, added before the reserved ones so they cannot
-	// override them.
+	// extra claims. These are added before the reserved ones, so they
+	// can't override them.
 	extra map[string]any
-	// userless issuance (client credentials, token exchange) adds no user
-	// claims and mints no ID or refresh token.
+	// userless is set for client credentials and token exchange. We then
+	// add no user claims, and mint no ID or refresh token.
 	userless bool
-	// tokenType, when set, mints exactly one token of that type URI
-	// instead of the access/ID/refresh set (token exchange).
+	// tokenType, if set, mints exactly one token of that type URI instead
+	// of the access/ID/refresh set. Token exchange uses this.
 	tokenType string
-	// refreshScope, when set, is the scope of the refresh token instead
-	// of scope (refresh rotation after narrowing).
+	// refreshScope, if set, is the scope of the refresh token instead of
+	// scope. Refresh rotation after a narrowing uses this.
 	refreshScope []string
 }
 
-// issue mints the tokens, registers them, and only then returns them: a
-// token the store does not know about could never be revoked.
+// issue mints the tokens and registers them. We only return them once
+// they are registered, because a token the store doesn't know about
+// could never be revoked.
 func (s *Server) issue(ctx context.Context, iss issuance) (*tokenResponse, error) {
 	var userClaims map[string]any
 	if !iss.userless {
@@ -399,8 +405,8 @@ func (s *Server) issue(ctx context.Context, iss issuance) (*tokenResponse, error
 			refreshScope = iss.scope
 		}
 		if !iss.userless && s.RefreshTokens != nil && containsScope(refreshScope, "offline_access") {
-			// Its own record: revoking it on rotation must not revoke the
-			// access token that is still in use.
+			// The refresh token gets its own record. Otherwise, revoking it
+			// on rotation would also revoke the access token still in use.
 			refreshID, err := generateToken()
 			if err != nil {
 				return nil, serverError(err)
@@ -425,8 +431,8 @@ func (s *Server) issue(ctx context.Context, iss issuance) (*tokenResponse, error
 	return set, nil
 }
 
-// minterForType picks the minter and token use for a requested token type
-// URI of a token exchange.
+// minterForType picks the minter and the token use for the requested
+// token type URI of a token exchange.
 func (s *Server) minterForType(uri string) (string, TokenMinter, error) {
 	var use string
 	var minter TokenMinter
@@ -438,8 +444,8 @@ func (s *Server) minterForType(uri string) (string, TokenMinter, error) {
 	case TokenTypeRefreshToken:
 		use, minter = TokenUseRefresh, s.RefreshTokens
 	default:
-		// An application-defined URI is served by AccessTokens, which is a
-		// RoutingMinter in that case.
+		// Application-defined URIs go to AccessTokens, which is expected
+		// to be a RoutingMinter in that case.
 		use, minter = TokenUseAccess, s.AccessTokens
 	}
 	if minter == nil {

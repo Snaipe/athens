@@ -44,11 +44,11 @@ const (
 )
 
 // Error is an OAuth 2.0 error response. Stores, policies and registrars
-// return it to choose the status and code the client sees; any other
-// error they return is answered as server_error and logged.
+// return it to choose the status and code the client sees. Any other
+// error they return is answered as server_error, and logged.
 type Error struct {
-	// Status is the HTTP status; zero means 400, or 401 for
-	// invalid_client.
+	// Status is the HTTP status. If zero, we use 400, or 401 for the
+	// error codes that call for it.
 	Status      int       `json:"-"`
 	Code        ErrorCode `json:"error"`
 	Description string    `json:"error_description,omitempty"`
@@ -115,16 +115,16 @@ func (e *redirectError) location() string {
 	return redirectLocation(e.RedirectURI, e.Mode, values)
 }
 
-// redirectLocation builds the redirect URI carrying values in the query
-// or in the fragment, keeping whatever query the registered URI already
-// has.
+// redirectLocation builds the redirect URI with values in the query or in
+// the fragment, keeping whatever query the registered URI already has.
 func redirectLocation(base *url.URL, mode ResponseMode, values url.Values) string {
 	u := *base
 	switch mode {
 	case ResponseFragment:
-		// Fragment, not RawFragment: String() only emits RawFragment when it
-		// is a valid encoding of Fragment, so setting RawFragment alone
-		// yields a URL with no fragment at all.
+		// This has to be Fragment, not RawFragment. String() only emits
+		// RawFragment if it is a valid encoding of Fragment, which means
+		// that setting RawFragment alone yields a URL with no fragment at
+		// all.
 		u.Fragment = values.Encode()
 	default:
 		q := u.Query()
