@@ -381,13 +381,21 @@ type ClientStore interface {
 // only served if Server.Clients implements it.
 type ClientRegistrar interface {
 	ClientStore
-	// RegisterClient creates a client from the submitted metadata.
-	// initialAccessToken is the bearer token presented with the request,
-	// or "" if there was none. Whether registration is open or needs a
-	// token is up to the registrar; it returns an *Error to refuse.
-	RegisterClient(ctx context.Context, initialAccessToken string, meta *ClientMetadata) (*Client, error)
+	// RegisterClient creates a client from a registration request. Whether
+	// registration is open or needs an initial access token is up to the
+	// registrar; it returns an *Error to refuse.
+	RegisterClient(ctx context.Context, req *RegistrationRequest) (*Client, error)
 	UpdateClient(ctx context.Context, id string, meta *ClientMetadata) (*Client, error)
 	DeleteClient(ctx context.Context, id string) error
+}
+
+// RegistrationRequest is what a client sends to register (RFC 7591).
+type RegistrationRequest struct {
+	// InitialAccessToken is the bearer token presented with the request,
+	// or "" if there was none.
+	InitialAccessToken string
+	// Metadata is the submitted client metadata.
+	Metadata *ClientMetadata
 }
 
 // ClientMetadata is the metadata submitted during dynamic client

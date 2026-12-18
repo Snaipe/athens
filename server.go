@@ -1049,7 +1049,7 @@ func (s *Server) postRegister(resp http.ResponseWriter, req *http.Request) error
 	if err != nil {
 		return err
 	}
-	client, err := registrar.RegisterClient(req.Context(), bearerToken(req), meta)
+	client, err := registrar.RegisterClient(req.Context(), &RegistrationRequest{InitialAccessToken: bearerToken(req), Metadata: meta})
 	if err != nil {
 		var oerr *Error
 		if errors.As(err, &oerr) {

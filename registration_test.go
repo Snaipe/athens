@@ -24,8 +24,9 @@ type registrar struct {
 	initialToken string
 }
 
-func (r registrar) RegisterClient(_ context.Context, initialAccessToken string, meta *athens.ClientMetadata) (*athens.Client, error) {
-	if r.initialToken != "" && initialAccessToken != r.initialToken {
+func (r registrar) RegisterClient(_ context.Context, req *athens.RegistrationRequest) (*athens.Client, error) {
+	meta := req.Metadata
+	if r.initialToken != "" && req.InitialAccessToken != r.initialToken {
 		return nil, &athens.Error{Status: http.StatusUnauthorized, Code: athens.InvalidToken, Description: "initial access token required"}
 	}
 	c := &athens.Client{ID: "c" + meta.ClientName, Secret: "s", RegistrationToken: "reg-" + meta.ClientName, RedirectURIs: meta.RedirectURIs, TokenEndpointAuth: meta.TokenEndpointAuthMethod}
