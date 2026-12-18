@@ -7,7 +7,6 @@ package athens
 
 import (
 	"context"
-	"crypto"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
@@ -387,11 +386,7 @@ func (s *Server) validateAny(ctx context.Context, token string) (tokenInfo, map[
 	if err != nil {
 		return tokenInfo{}, nil, fmt.Errorf("loading public keys: %w", err)
 	}
-	keys := make(map[string]crypto.PublicKey, len(pubs))
-	for _, pub := range pubs {
-		keys[pub.KID] = pub.Key
-	}
-	claims, err := s.validator().Validate(ctx, keys, token)
+	claims, err := s.validator().Validate(ctx, KeySet(pubs), token)
 	if err != nil {
 		return tokenInfo{}, nil, err
 	}

@@ -206,14 +206,17 @@ func (s *memStore) SaveToken(_ context.Context, token string, claims map[string]
 	return nil
 }
 
-func (s *memStore) GetToken(_ context.Context, token string) (map[string]any, time.Time, error) {
+func (s *memStore) GetToken(_ context.Context, token string) (map[string]any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.opaque[token]
 	if !ok {
-		return nil, time.Time{}, athens.UnknownToken(nil)
+		return nil, athens.UnknownToken(nil)
 	}
-	return e.claims, e.expiresAt, nil
+	if !e.expiresAt.IsZero() && time.Now().After(e.expiresAt) {
+		return nil, athens.UnknownToken(errors.New("expired"))
+	}
+	return e.claims, nil
 }
 
 func (s *memStore) DeleteToken(_ context.Context, token string) error {
@@ -928,7 +931,7 @@ func TestValidatorIndependentOfMinters(t *testing.T) {
 	if resp.StatusCode != 200 {
 		t.Fatalf("revoke: %d", resp.StatusCode)
 	}
-	if _, _, err := store.GetToken(context.Background(), legacyToken); err == nil {
+	if _, err := store.GetToken(context.Background(), legacyToken); err == nil {
 		t.Error("legacy token still in the opaque store after revocation")
 	}
 }

@@ -13,7 +13,6 @@ import (
 	"crypto"
 	"crypto/rand"
 	"encoding/base64"
-	"errors"
 	"fmt"
 	"time"
 )
@@ -30,11 +29,14 @@ const TokenTypeURI = "urn:ietf:params:oauth:token-type:access_token"
 type Store interface {
 	// SaveToken records the claims under token until expiresAt.
 	SaveToken(ctx context.Context, token string, claims map[string]any, expiresAt time.Time) error
-	// GetToken returns the claims and expiry recorded for token. If there
-	// is no such token, the error must be one that athens.IsUnknownToken
-	// recognises (athens.UnknownToken builds one). We check the expiry
-	// ourselves.
-	GetToken(ctx context.Context, token string) (claims map[string]any, expiresAt time.Time, err error)
+	// GetToken returns the claims recorded for token. If there is no such
+	// token, or if it has expired, the error must be one that
+	// athens.IsUnknownToken recognises (athens.UnknownToken builds one).
+	//
+	// Note that enforcing the expiry is the store's job. Stores with a
+	// native notion of expiry (e.g. a Redis TTL) get this for free; the
+	// others check the time they were given in SaveToken.
+	GetToken(ctx context.Context, token string) (map[string]any, error)
 	// DeleteToken removes the record. If there is none, the error must be
 	// one that athens.IsUnknownToken recognises.
 	DeleteToken(ctx context.Context, token string) error
@@ -69,27 +71,35 @@ func New(cfg Config) *Minter {
 // TokenTypeURI reports TokenTypeURI.
 func (m *Minter) TokenTypeURI() string { return TokenTypeURI }
 
-// Mint stores claims under a fresh random token.
+// Mint stores the claims under a fresh random token, with iat and exp
+// added.
 func (m *Minter) Mint(ctx context.Context, _ string, _ crypto.Signer, _ string, claims map[string]any) (string, time.Duration, error) {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
 		return "", 0, fmt.Errorf("generating token: %w", err)
 	}
 	token := base64.RawURLEncoding.EncodeToString(b)
-	if err := m.store.SaveToken(ctx, token, claims, time.Now().Add(m.ttl)); err != nil {
+
+	// Record when the token was issued and when it expires along with the
+	// claims, so that introspection can report them like it does for JWTs.
+	now := time.Now()
+	stored := make(map[string]any, len(claims)+2)
+	for k, v := range claims {
+		stored[k] = v
+	}
+	stored["iat"] = now.Unix()
+	stored["exp"] = now.Add(m.ttl).Unix()
+	if err := m.store.SaveToken(ctx, token, stored, now.Add(m.ttl)); err != nil {
 		return "", 0, fmt.Errorf("saving token: %w", err)
 	}
 	return token, m.ttl, nil
 }
 
-// Validate looks the token up, and refuses it if it has expired.
+// Validate looks the token up in the store.
 func (m *Minter) Validate(ctx context.Context, _ map[string]crypto.PublicKey, token string) (map[string]any, error) {
-	claims, expiresAt, err := m.store.GetToken(ctx, token)
+	claims, err := m.store.GetToken(ctx, token)
 	if err != nil {
 		return nil, fmt.Errorf("looking up token: %w", err)
-	}
-	if !expiresAt.IsZero() && time.Now().After(expiresAt) {
-		return nil, errors.New("token expired")
 	}
 	return claims, nil
 }

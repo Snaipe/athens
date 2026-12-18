@@ -516,6 +516,16 @@ type PublicKey struct {
 	ExpiresAt time.Time
 }
 
+// KeySet turns the keys a KeyManager publishes into the map that
+// TokenValidator.Validate takes.
+func KeySet(pubs []PublicKey) map[string]crypto.PublicKey {
+	keys := make(map[string]crypto.PublicKey, len(pubs))
+	for _, pub := range pubs {
+		keys[pub.KID] = pub.Key
+	}
+	return keys
+}
+
 // User is an Athens-managed user account. Athens assigns its own subject
 // identifier and tracks which upstream connections are linked.
 type User struct {
