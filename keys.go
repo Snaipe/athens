@@ -42,6 +42,12 @@ type RotatingKeyConfig struct {
 	// RetireAfter is how long a key stays in the JWKS after it stopped
 	// signing, so tokens signed with it can still be verified. It must
 	// exceed the longest token lifetime. Defaults to DefaultRetireAfter.
+	//
+	// NOTE: this assumes that tokens expire by time. If you issue tokens
+	// that don't (e.g. biscuits bound to the lifetime of a resource),
+	// retiring a key makes all of them unverifiable, and you need to keep
+	// your keys for as long as such tokens may live. Either set this to
+	// something very large, or use your own KeyManager.
 	RetireAfter time.Duration
 
 	// Store persists keys across restarts. Required.

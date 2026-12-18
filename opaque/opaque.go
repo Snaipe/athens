@@ -56,14 +56,18 @@ type Minter struct {
 	ttl   time.Duration
 }
 
-// New returns a Minter for cfg. It panics if cfg.Store is nil; this is a
-// programming error, and it shows at startup.
+// New returns a Minter for cfg. It panics if cfg.Store is nil or if the
+// TTL ends up negative or zero; these are programming errors, and they
+// show at startup.
 func New(cfg Config) *Minter {
 	if cfg.Store == nil {
 		panic("opaque: Config.Store is required")
 	}
 	if cfg.TTL == 0 {
 		cfg.TTL = DefaultTTL
+	}
+	if cfg.TTL <= 0 {
+		panic("opaque: Config.TTL must be positive")
 	}
 	return &Minter{store: cfg.Store, ttl: cfg.TTL}
 }

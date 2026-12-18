@@ -70,6 +70,11 @@ const (
 	GrantTokenExchange     = "urn:ietf:params:oauth:grant-type:token-exchange"
 )
 
+// NoExpiry is the ttl a TokenMinter returns for a token that doesn't
+// expire by time. Minters that don't import Athens return the same value,
+// time.Duration(1<<63 - 1), i.e. the largest duration there is.
+const NoExpiry = time.Duration(1<<63 - 1)
+
 // ClaimTokenUse is the claim we add to every token we mint to record what
 // the token is for. This is what stops an ID token from being presented
 // as an access token, or an access token as a refresh token.
@@ -97,6 +102,11 @@ const (
 // for a token exchange it is the requested_token_type. Minters that issue
 // something other than what was asked for can implement TokenTyper to
 // say so.
+//
+// ttl is how long the token lives. Minters return NoExpiry for tokens
+// that don't expire by time (e.g. a biscuit whose checks depend on a
+// resource), and we then leave expires_in out of the token response. A
+// zero or negative ttl is a bug in the minter, and we panic on it.
 type TokenMinter interface {
 	Mint(ctx context.Context, kid string, key crypto.Signer, tokenType string, claims map[string]any) (token string, ttl time.Duration, err error)
 }

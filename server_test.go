@@ -1094,3 +1094,42 @@ func TestMultiValidatorUnknownVersusRefused(t *testing.T) {
 		t.Fatalf("a refusal must not read as unknown: %v", err)
 	}
 }
+
+type fixedTTLMinter struct{ ttl time.Duration }
+
+func (m fixedTTLMinter) Mint(context.Context, string, crypto.Signer, string, map[string]any) (string, time.Duration, error) {
+	return "tok", m.ttl, nil
+}
+
+// NoExpiry is the one way for a minter to say "never"; the response then
+// has no expires_in at all. Any other lifetime is reported in whole
+// seconds, rounded up.
+func TestMinterLifetime(t *testing.T) {
+	f := newFixture(t, nil)
+	form := url.Values{"grant_type": {"client_credentials"}}
+
+	issue := func(ttl time.Duration) map[string]any {
+		t.Helper()
+		f.srv.AccessTokens = fixedTTLMinter{ttl: ttl}
+		resp, body := f.postForm("/oauth/token", form, basicAuth("web", "s3cret"))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("token request with ttl %v: %d %v", ttl, resp.StatusCode, body)
+		}
+		return body
+	}
+
+	body := issue(athens.NoExpiry)
+	if _, ok := body["expires_in"]; ok {
+		t.Errorf("never-expiring token has expires_in: %v", body)
+	}
+
+	body = issue(500 * time.Millisecond)
+	if body["expires_in"] != float64(1) {
+		t.Errorf("half a second should be reported as one second, got %v", body["expires_in"])
+	}
+
+	body = issue(90 * time.Second)
+	if body["expires_in"] != float64(90) {
+		t.Errorf("expires_in = %v, want 90", body["expires_in"])
+	}
+}

@@ -380,7 +380,9 @@ func (s *Server) issue(ctx context.Context, iss issuance) (*tokenResponse, error
 			return nil, serverError(fmt.Errorf("minting %s: %w", iss.tokenType, err))
 		}
 		set.AccessToken = token
-		set.ExpiresIn = int(ttl.Seconds())
+		if ttl != NoExpiry {
+			set.ExpiresIn = expiresIn(ttl)
+		}
 		set.IssuedTokenType = iss.tokenType
 		if t, ok := minter.(TokenTyper); ok {
 			set.IssuedTokenType = t.TokenTypeURI()
@@ -391,7 +393,9 @@ func (s *Server) issue(ctx context.Context, iss issuance) (*tokenResponse, error
 			return nil, serverError(fmt.Errorf("minting access token: %w", err))
 		}
 		set.AccessToken = token
-		set.ExpiresIn = int(ttl.Seconds())
+		if ttl != NoExpiry {
+			set.ExpiresIn = expiresIn(ttl)
+		}
 
 		if !iss.userless && s.IDTokens != nil && containsScope(iss.scope, "openid") {
 			token, _, err := s.IDTokens.Mint(ctx, kid, key, TokenTypeIDToken, claimsFor(TokenUseID, tokenID, iss.scope))
@@ -429,6 +433,20 @@ func (s *Server) issue(ctx context.Context, iss issuance) (*tokenResponse, error
 		}
 	}
 	return set, nil
+}
+
+// expiresIn turns the lifetime a minter returned into the expires_in
+// value of the token response.
+//
+// A minter that returns no lifetime is broken, and we panic rather than
+// mint tokens with a lifetime we don't know. Note that expires_in is a
+// whole number of seconds, so we round up: a token that lives half a
+// second expires in one second, never in zero.
+func expiresIn(ttl time.Duration) int {
+	if ttl <= 0 {
+		panic(fmt.Sprintf("athens: minter returned a token lifetime of %v", ttl))
+	}
+	return int((ttl + time.Second - 1) / time.Second)
 }
 
 // minterForType picks the minter and the token use for the requested

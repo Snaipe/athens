@@ -45,10 +45,14 @@ type Minter struct {
 	cfg Config
 }
 
-// New returns a Minter for cfg.
+// New returns a Minter for cfg. It panics if the TTL ends up negative or
+// zero, which is a programming error that shows at startup.
 func New(cfg Config) *Minter {
 	if cfg.TTL == 0 {
 		cfg.TTL = DefaultTTL
+	}
+	if cfg.TTL <= 0 {
+		panic("jwt: Config.TTL must be positive")
 	}
 	return &Minter{cfg: cfg}
 }
