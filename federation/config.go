@@ -8,19 +8,22 @@ package federation
 import (
 	"context"
 	"crypto"
-	"crypto/ecdsa"
-	"crypto/ed25519"
-	"crypto/elliptic"
-	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
-	"encoding/json"
+	"errors"
 	"fmt"
-	"math/big"
 	"net/http"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+
+	"snai.pe/athens"
 )
+
+// DefaultConfigTTL is the entity configuration lifetime when
+// Entity.ConfigTTL is zero.
+const DefaultConfigTTL = 24 * time.Hour
 
 // Entity represents this Athens instance as a federation entity.
 // It serves the entity configuration at /.well-known/openid-federation
@@ -30,6 +33,8 @@ type Entity struct {
 	EntityID string
 
 	// Key is the federation signing key (used to sign entity configs).
+	// It is not the key that signs tokens; that one is published in
+	// Metadata.
 	Key crypto.Signer
 
 	// AuthorityHints are the entity IDs of our immediate superiors.
@@ -41,163 +46,97 @@ type Entity struct {
 	// Resolver resolves trust chains to validate foreign entities.
 	Resolver *Resolver
 
-	// ConfigTTL is how long the entity config is valid. Defaults to 24h.
+	// ConfigTTL is how long the entity config is valid. Defaults to
+	// DefaultConfigTTL.
 	ConfigTTL time.Duration
 }
 
-// ServeEntityConfig handles GET /.well-known/openid-federation
+// ServeEntityConfig handles GET /.well-known/openid-federation.
 func (e *Entity) ServeEntityConfig(resp http.ResponseWriter, req *http.Request) {
+	signed, err := e.entityConfig()
+	if err != nil {
+		http.Error(resp, "internal error", http.StatusInternalServerError)
+		return
+	}
+	resp.Header().Set("Content-Type", "application/entity-statement+jwt")
+	if _, err := resp.Write([]byte(signed)); err != nil {
+		// The client went away while we were writing. There's nothing left
+		// to tell it.
+		return
+	}
+}
+
+func (e *Entity) entityConfig() (string, error) {
 	ttl := e.ConfigTTL
 	if ttl == 0 {
-		ttl = 24 * time.Hour
+		ttl = DefaultConfigTTL
+	}
+	if e.Key == nil {
+		return "", errors.New("federation: Entity.Key is required")
+	}
+
+	kid, err := keyID(e.Key.Public())
+	if err != nil {
+		return "", err
+	}
+	jwk, err := athens.MarshalJWK(athens.PublicKey{KID: kid, Key: e.Key.Public()})
+	if err != nil {
+		return "", err
 	}
 
 	now := time.Now()
 	claims := jwt.MapClaims{
-		"iss":             e.EntityID,
-		"sub":             e.EntityID,
-		"iat":             now.Unix(),
-		"exp":             now.Add(ttl).Unix(),
-		"authority_hints": e.AuthorityHints,
+		"iss":  e.EntityID,
+		"sub":  e.EntityID,
+		"iat":  now.Unix(),
+		"exp":  now.Add(ttl).Unix(),
+		"jwks": athens.JWKSet{Keys: []athens.JWK{jwk}},
 	}
-
+	if len(e.AuthorityHints) > 0 {
+		claims["authority_hints"] = e.AuthorityHints
+	}
 	if e.Metadata != nil {
-		metaJSON, err := json.Marshal(e.Metadata)
-		if err == nil {
-			var metaMap map[string]any
-			json.Unmarshal(metaJSON, &metaMap)
-			claims["metadata"] = metaMap
-		}
+		claims["metadata"] = e.Metadata
 	}
 
-	jwks, err := publicKeyJWKS(e.Key)
+	method, err := signingMethod(e.Key.Public())
 	if err != nil {
-		http.Error(resp, "internal error", http.StatusInternalServerError)
-		return
+		return "", err
 	}
-	claims["jwks"] = jwks
-
-	method, err := signingMethod(e.Key)
-	if err != nil {
-		http.Error(resp, "internal error", http.StatusInternalServerError)
-		return
-	}
-
 	token := jwt.NewWithClaims(method, claims)
+	token.Header["kid"] = kid
+	token.Header["typ"] = "entity-statement+jwt"
 	signed, err := token.SignedString(e.Key)
 	if err != nil {
-		http.Error(resp, "internal error", http.StatusInternalServerError)
-		return
+		return "", fmt.Errorf("signing entity configuration: %w", err)
 	}
+	return signed, nil
+}
 
-	resp.Header().Set("Content-Type", "application/entity-statement+jwt")
-	resp.Write([]byte(signed))
+// keyID derives a stable identifier from the public key's DER encoding.
+func keyID(pub crypto.PublicKey) (string, error) {
+	der, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		return "", fmt.Errorf("encoding public key: %w", err)
+	}
+	sum := sha256.Sum256(der)
+	return base64.RawURLEncoding.EncodeToString(sum[:16]), nil
 }
 
 // ValidateEntityToken validates a token from a foreign entity by
-// resolving their trust chain and verifying the token signature.
+// resolving their trust chain and verifying the token signature with the
+// keys published in their openid_provider metadata.
+//
+// Note that we check the issuer and the expiry, but not the audience. This
+// is because which audiences are acceptable is a policy decision, and the
+// Policy gets the claims to make it.
 func (e *Entity) ValidateEntityToken(ctx context.Context, issuerID string, token string) (map[string]any, error) {
 	if e.Resolver == nil {
-		return nil, fmt.Errorf("no resolver configured")
+		return nil, errors.New("no resolver configured")
 	}
-
 	keys, err := e.Resolver.ResolveKeys(ctx, issuerID)
 	if err != nil {
 		return nil, fmt.Errorf("resolving trust chain for %s: %w", issuerID, err)
 	}
-
-	var lastErr error
-	for _, key := range keys {
-		parsed, err := jwt.Parse(token, func(t *jwt.Token) (any, error) {
-			return key, nil
-		})
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		claims, ok := parsed.Claims.(jwt.MapClaims)
-		if !ok || !parsed.Valid {
-			lastErr = fmt.Errorf("invalid token claims")
-			continue
-		}
-		return map[string]any(claims), nil
-	}
-	return nil, fmt.Errorf("token validation failed: %w", lastErr)
-}
-
-func publicKeyJWKS(key crypto.Signer) (map[string]any, error) {
-	// Serialize the public key to JWK format
-	pub := key.Public()
-	jwkData, err := marshalPublicKeyJWK(pub)
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{"keys": []any{jwkData}}, nil
-}
-
-func marshalPublicKeyJWK(pub crypto.PublicKey) (map[string]any, error) {
-	switch k := pub.(type) {
-	case *rsa.PublicKey:
-		return map[string]any{
-			"kty": "RSA",
-			"n":   b64Encode(k.N.Bytes()),
-			"e":   b64Encode(big.NewInt(int64(k.E)).Bytes()),
-			"use": "sig",
-		}, nil
-	case *ecdsa.PublicKey:
-		crv := ""
-		byteLen := 0
-		switch k.Curve {
-		case elliptic.P256():
-			crv = "P-256"
-			byteLen = 32
-		case elliptic.P384():
-			crv = "P-384"
-			byteLen = 48
-		case elliptic.P521():
-			crv = "P-521"
-			byteLen = 66
-		default:
-			return nil, fmt.Errorf("unsupported EC curve")
-		}
-		xPad := make([]byte, byteLen)
-		yPad := make([]byte, byteLen)
-		xBytes := k.X.Bytes()
-		yBytes := k.Y.Bytes()
-		copy(xPad[byteLen-len(xBytes):], xBytes)
-		copy(yPad[byteLen-len(yBytes):], yBytes)
-		return map[string]any{
-			"kty": "EC",
-			"crv": crv,
-			"x":   b64Encode(xPad),
-			"y":   b64Encode(yPad),
-			"use": "sig",
-		}, nil
-	case ed25519.PublicKey:
-		return map[string]any{
-			"kty": "OKP",
-			"crv": "Ed25519",
-			"x":   b64Encode([]byte(k)),
-			"use": "sig",
-		}, nil
-	default:
-		return nil, fmt.Errorf("unsupported key type %T", pub)
-	}
-}
-
-func b64Encode(b []byte) string {
-	return base64.RawURLEncoding.EncodeToString(b)
-}
-
-func signingMethod(key crypto.Signer) (jwt.SigningMethod, error) {
-	switch key.Public().(type) {
-	case *ecdsa.PublicKey:
-		return jwt.SigningMethodES256, nil
-	case *rsa.PublicKey:
-		return jwt.SigningMethodRS256, nil
-	case ed25519.PublicKey:
-		return jwt.SigningMethodEdDSA, nil
-	default:
-		return nil, fmt.Errorf("unsupported key type %T", key)
-	}
+	return verifyJWT(token, keys, jwt.WithIssuer(issuerID))
 }
