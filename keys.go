@@ -13,25 +13,42 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"encoding/base64"
+	"errors"
 	"fmt"
+	"log/slog"
+	"slices"
 	"sync"
 	"time"
 )
 
-// RotatingKeyConfig configures the built-in rotating key manager.
+// Defaults of RotatingKeyConfig.
+const (
+	DefaultRotateEvery = 24 * time.Hour
+	DefaultRetireAfter = 48 * time.Hour
+	DefaultAlgorithm   = "EdDSA"
+)
+
+// RotatingKeyConfig configures RotatingKeyManager.
 type RotatingKeyConfig struct {
-	// Algorithm is the signing algorithm. Supported: ES256, ES384, RS256, EdDSA.
+	// Algorithm is the signing algorithm: ES256, ES384, RS256 or EdDSA.
+	// Defaults to DefaultAlgorithm.
 	Algorithm string
 
-	// RotateEvery is how often a new key is generated. Defaults to 24h.
+	// RotateEvery is how often a new key is generated. Defaults to
+	// DefaultRotateEvery.
 	RotateEvery time.Duration
 
-	// RetireAfter is how long old keys remain in the JWKS after rotation,
-	// so tokens signed with them can still be verified. Defaults to 48h.
+	// RetireAfter is how long a key stays in the JWKS after it stopped
+	// signing, so tokens signed with it can still be verified. It must
+	// exceed the longest token lifetime. Defaults to DefaultRetireAfter.
 	RetireAfter time.Duration
 
 	// Store persists keys across restarts. Required.
 	Store KeyStore
+
+	// Logger receives rotation failures from Run. Nil means slog.Default.
+	Logger *slog.Logger
 }
 
 // KeyStore persists key material for the rotating key manager.
@@ -50,34 +67,43 @@ type KeyEntry struct {
 	ExpiresAt time.Time
 }
 
-// RotatingKeyManager automatically rotates signing keys on a schedule.
-// It implements KeyManager.
+// RotatingKeyManager generates a new signing key on a schedule and keeps
+// retired keys in the public set until their tokens have expired. It
+// implements KeyManager.
+//
+// Rotation happens in Run, which the application starts in a goroutine;
+// without it the manager keeps signing with the key loaded or generated
+// at construction.
 type RotatingKeyManager struct {
-	cfg     RotatingKeyConfig
+	cfg RotatingKeyConfig
+
 	mu      sync.RWMutex
 	keys    []*KeyEntry
 	current *KeyEntry
 }
 
-// NewRotatingKeyManager creates a key manager that automatically rotates
-// signing keys on the configured schedule.
-func NewRotatingKeyManager(cfg RotatingKeyConfig) (*RotatingKeyManager, error) {
+// NewRotatingKeyManager loads the stored keys and generates the first one
+// when none is current.
+func NewRotatingKeyManager(ctx context.Context, cfg RotatingKeyConfig) (*RotatingKeyManager, error) {
 	if cfg.Store == nil {
-		panic("athens: RotatingKeyConfig.Store must not be nil")
+		return nil, errors.New("athens: RotatingKeyConfig.Store is required")
 	}
 	if cfg.Algorithm == "" {
-		cfg.Algorithm = "EdDSA"
+		cfg.Algorithm = DefaultAlgorithm
 	}
 	if cfg.RotateEvery == 0 {
-		cfg.RotateEvery = 24 * time.Hour
+		cfg.RotateEvery = DefaultRotateEvery
 	}
 	if cfg.RetireAfter == 0 {
-		cfg.RetireAfter = 48 * time.Hour
+		cfg.RetireAfter = DefaultRetireAfter
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
 	}
 
 	m := &RotatingKeyManager{cfg: cfg}
 
-	keys, err := cfg.Store.LoadKeys(context.Background())
+	keys, err := cfg.Store.LoadKeys(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("loading keys: %w", err)
 	}
@@ -89,24 +115,44 @@ func NewRotatingKeyManager(cfg RotatingKeyConfig) (*RotatingKeyManager, error) {
 	}
 
 	if m.current == nil || time.Since(m.current.CreatedAt) > cfg.RotateEvery {
-		if err := m.rotate(context.Background()); err != nil {
+		if err := m.rotate(ctx); err != nil {
 			return nil, fmt.Errorf("generating initial key: %w", err)
 		}
 	}
-
-	go m.runRotation()
 	return m, nil
 }
 
+// Run rotates keys every RotateEvery until ctx is cancelled, and returns
+// ctx.Err(). A rotation that fails is logged and retried at the next
+// tick; the current key keeps signing meanwhile.
+func (m *RotatingKeyManager) Run(ctx context.Context) error {
+	ticker := time.NewTicker(m.cfg.RotateEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			if err := m.rotate(ctx); err != nil {
+				m.cfg.Logger.ErrorContext(ctx, "key rotation failed", "error", err)
+			}
+		}
+	}
+}
+
+// CurrentKey implements KeyManager.
 func (m *RotatingKeyManager) CurrentKey(_ context.Context) (string, crypto.Signer, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if m.current == nil {
-		return "", nil, fmt.Errorf("no signing key available")
+		return "", nil, errors.New("no signing key available")
 	}
 	return m.current.KID, m.current.Key, nil
 }
 
+// PublicKeys implements KeyManager. The current key is always included,
+// even past its expiry, so that a stalled rotation degrades to a key that
+// lives too long rather than to tokens nobody can verify.
 func (m *RotatingKeyManager) PublicKeys(_ context.Context) ([]PublicKey, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -114,7 +160,7 @@ func (m *RotatingKeyManager) PublicKeys(_ context.Context) ([]PublicKey, error) 
 	now := time.Now()
 	result := make([]PublicKey, 0, len(m.keys))
 	for _, k := range m.keys {
-		if !k.ExpiresAt.IsZero() && now.After(k.ExpiresAt) {
+		if k != m.current && !k.ExpiresAt.IsZero() && now.After(k.ExpiresAt) {
 			continue
 		}
 		result = append(result, PublicKey{
@@ -132,7 +178,6 @@ func (m *RotatingKeyManager) rotate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-
 	kid, err := generateKID()
 	if err != nil {
 		return err
@@ -146,9 +191,8 @@ func (m *RotatingKeyManager) rotate(ctx context.Context) error {
 		CreatedAt: now,
 		ExpiresAt: now.Add(m.cfg.RotateEvery + m.cfg.RetireAfter),
 	}
-
 	if err := m.cfg.Store.SaveKey(ctx, entry); err != nil {
-		return err
+		return fmt.Errorf("saving key %s: %w", kid, err)
 	}
 
 	m.mu.Lock()
@@ -156,32 +200,37 @@ func (m *RotatingKeyManager) rotate(ctx context.Context) error {
 	m.current = entry
 	m.mu.Unlock()
 
-	m.retire(ctx)
-	return nil
+	return m.retire(ctx)
 }
 
-func (m *RotatingKeyManager) retire(ctx context.Context) {
+// retire drops keys past their expiry from the store, then from the set.
+// A key the store still has stays verifiable until its delete succeeds at
+// a later rotation.
+func (m *RotatingKeyManager) retire(ctx context.Context) error {
 	now := time.Now()
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	live := m.keys[:0]
+	m.mu.RLock()
+	var expired []*KeyEntry
 	for _, k := range m.keys {
-		if k.ExpiresAt.IsZero() || now.Before(k.ExpiresAt) {
-			live = append(live, k)
-		} else {
-			_ = m.cfg.Store.DeleteKey(ctx, k.KID)
+		if k != m.current && !k.ExpiresAt.IsZero() && now.After(k.ExpiresAt) {
+			expired = append(expired, k)
 		}
 	}
-	m.keys = live
-}
+	m.mu.RUnlock()
 
-func (m *RotatingKeyManager) runRotation() {
-	ticker := time.NewTicker(m.cfg.RotateEvery)
-	defer ticker.Stop()
-	for range ticker.C {
-		_ = m.rotate(context.Background())
+	var errs []error
+	deleted := map[*KeyEntry]bool{}
+	for _, k := range expired {
+		if err := m.cfg.Store.DeleteKey(ctx, k.KID); err != nil {
+			errs = append(errs, fmt.Errorf("deleting retired key %s: %w", k.KID, err))
+			continue
+		}
+		deleted[k] = true
 	}
+
+	m.mu.Lock()
+	m.keys = slices.DeleteFunc(m.keys, func(k *KeyEntry) bool { return deleted[k] })
+	m.mu.Unlock()
+	return errors.Join(errs...)
 }
 
 func generateKey(algorithm string) (crypto.Signer, error) {
@@ -201,14 +250,9 @@ func generateKey(algorithm string) (crypto.Signer, error) {
 }
 
 func generateKID() (string, error) {
-	b := make([]byte, 12)
+	b := make([]byte, 9) // 72 bits, enough that two keys never collide
 	if _, err := rand.Read(b); err != nil {
 		return "", err
 	}
-	const charset = "abcdefghijklmnopqrstuvwxyz0123456789"
-	kid := make([]byte, len(b))
-	for i, v := range b {
-		kid[i] = charset[int(v)%len(charset)]
-	}
-	return string(kid), nil
+	return base64.RawURLEncoding.EncodeToString(b), nil
 }
