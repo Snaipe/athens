@@ -6,230 +6,256 @@
 package athens
 
 import (
-	"encoding/json"
+	"context"
 	"fmt"
 	"net/http"
-	"strings"
 	"time"
 )
 
+// tokenResponse is the token endpoint's success body (RFC 6749 §5.1,
+// OpenID Connect Core §3.1.3.3, RFC 8693 §2.2.1).
+type tokenResponse struct {
+	AccessToken     string `json:"access_token"`
+	TokenType       string `json:"token_type"`
+	ExpiresIn       int    `json:"expires_in,omitempty"`
+	Scope           string `json:"scope,omitempty"`
+	IDToken         string `json:"id_token,omitempty"`
+	RefreshToken    string `json:"refresh_token,omitempty"`
+	IssuedTokenType string `json:"issued_token_type,omitempty"`
+}
 
 func (s *Server) postToken(resp http.ResponseWriter, req *http.Request) error {
 	if err := req.ParseForm(); err != nil {
-		return &oauthError{Status: http.StatusBadRequest, Code: ErrInvalidRequest, Description: "malformed request body"}
+		return &Error{Code: InvalidRequest, Description: "malformed request body", Cause: err}
 	}
-
-	switch req.Form.Get("grant_type") {
-	case "authorization_code":
-		return s.handleAuthorizationCode(resp, req)
-	case "refresh_token":
-		return s.handleRefreshToken(resp, req)
-	case "client_credentials":
-		return s.handleClientCredentials(resp, req)
-	case "urn:ietf:params:oauth:grant-type:device_code":
-		return s.handleDeviceCode(resp, req)
-	case "urn:ietf:params:oauth:grant-type:token-exchange":
-		return s.handleTokenExchange(resp, req)
-	default:
-		return &oauthError{Status: http.StatusBadRequest, Code: ErrUnsupportedGrantType}
-	}
-}
-
-func (s *Server) handleAuthorizationCode(resp http.ResponseWriter, req *http.Request) error {
 	client, err := s.authenticateClient(req)
 	if err != nil {
 		return err
 	}
 
-	authCode, err := s.Store.RedeemCode(req.Context(), req.Form.Get("code"))
+	grant := req.Form.Get("grant_type")
+	var set *tokenResponse
+	switch grant {
+	case GrantAuthorizationCode:
+		set, err = s.authorizationCodeGrant(req, client)
+	case GrantRefreshToken:
+		set, err = s.refreshTokenGrant(req, client)
+	case GrantClientCredentials:
+		set, err = s.clientCredentialsGrant(req, client)
+	case GrantDeviceCode:
+		set, err = s.deviceCodeGrant(req, client)
+	case GrantTokenExchange:
+		set, err = s.tokenExchangeGrant(req, client)
+	default:
+		return &Error{Code: UnsupportedGrantType}
+	}
 	if err != nil {
-		return &oauthError{Status: http.StatusBadRequest, Code: ErrInvalidGrant, Description: "invalid or expired authorization code"}
+		return err
 	}
+	return writeSensitiveJSON(resp, req, http.StatusOK, set)
+}
 
+func (s *Server) authorizationCodeGrant(req *http.Request, client *Client) (*tokenResponse, error) {
+	authCode, err := s.Store.RedeemCode(req.Context(), req.Form.Get("code"))
+	if err != nil || time.Now().After(authCode.ExpiresAt) {
+		return nil, &Error{Code: InvalidGrant, Description: "invalid or expired authorization code", Cause: err}
+	}
 	if authCode.ClientID != client.ID {
-		return &oauthError{Status: http.StatusBadRequest, Code: ErrInvalidGrant, Description: "client mismatch"}
+		return nil, &Error{Code: InvalidGrant, Description: "client mismatch"}
 	}
-
 	if authCode.RedirectURI != req.Form.Get("redirect_uri") {
-		return &oauthError{Status: http.StatusBadRequest, Code: ErrInvalidGrant, Description: "redirect_uri mismatch"}
+		return nil, &Error{Code: InvalidGrant, Description: "redirect_uri mismatch"}
 	}
-
 	if authCode.PKCEChallenge != "" {
 		verifier := req.Form.Get("code_verifier")
 		if verifier == "" {
-			return &oauthError{Status: http.StatusBadRequest, Code: ErrInvalidGrant, Description: "code_verifier required"}
+			return nil, &Error{Code: InvalidGrant, Description: "code_verifier required"}
 		}
 		if !verifyPKCE(authCode.PKCEChallenge, authCode.PKCEChallengeMethod, verifier) {
-			return &oauthError{Status: http.StatusBadRequest, Code: ErrInvalidGrant, Description: "PKCE verification failed"}
+			return nil, &Error{Code: InvalidGrant, Description: "PKCE verification failed"}
 		}
 	}
-
-	return s.issueTokens(resp, req, client, authCode.Subject, authCode.Scope, authCode.Nonce, "authorization_code")
+	if err := s.authorize(req.Context(), &GrantRequest{Client: client, GrantType: GrantAuthorizationCode, Scope: authCode.Scope}); err != nil {
+		return nil, err
+	}
+	return s.issue(req.Context(), issuance{
+		client:  client,
+		subject: authCode.Subject,
+		scope:   authCode.Scope,
+		nonce:   authCode.Nonce,
+		grant:   GrantAuthorizationCode,
+	})
 }
 
-func (s *Server) handleRefreshToken(resp http.ResponseWriter, req *http.Request) error {
-	client, err := s.authenticateClient(req)
-	if err != nil {
-		return err
+// refreshTokenGrant rotates the refresh token. The presented token is
+// revoked before the new one is issued, so that two requests replaying
+// the same refresh token cannot both succeed (RFC 9700 §4.14.2); the
+// price is that a server failure during issuance leaves the client to
+// log in again, which is the lesser harm.
+func (s *Server) refreshTokenGrant(req *http.Request, client *Client) (*tokenResponse, error) {
+	if s.RefreshTokens == nil {
+		return nil, &Error{Code: UnsupportedGrantType}
 	}
-
 	refreshToken := req.Form.Get("refresh_token")
-
-	claims, err := s.validateToken(req.Context(), refreshToken)
+	info, _, err := s.validate(req.Context(), TokenUseRefresh, refreshToken)
 	if err != nil {
-		return &oauthError{Status: http.StatusBadRequest, Code: ErrInvalidGrant, Description: "invalid refresh token"}
+		return nil, &Error{Code: InvalidGrant, Description: "invalid refresh token", Cause: err}
 	}
-
-	info := extractTokenInfo(claims)
-
 	if info.Audience != client.ID {
-		return &oauthError{Status: http.StatusBadRequest, Code: ErrInvalidGrant, Description: "client mismatch"}
+		return nil, &Error{Code: InvalidGrant, Description: "client mismatch"}
 	}
-
-	s.revokeToken(req.Context(), refreshToken)
+	if err := s.checkRevoked(req.Context(), info); err != nil {
+		return nil, err
+	}
 
 	scope := info.Scope
-	if requested := req.Form.Get("scope"); requested != "" {
-		scope = strings.Split(requested, " ")
-	}
-
-	return s.issueTokens(resp, req, client, info.Subject, scope, "", "refresh_token")
-}
-
-func (s *Server) handleClientCredentials(resp http.ResponseWriter, req *http.Request) error {
-	client, err := s.authenticateClient(req)
-	if err != nil {
-		return err
-	}
-
-	if client.Public {
-		return &oauthError{Status: http.StatusUnauthorized, Code: ErrInvalidClient, Description: "public clients cannot use client_credentials"}
-	}
-
-	scope := strings.Split(req.Form.Get("scope"), " ")
-
-	_, key, err := s.Keys.CurrentKey(req.Context())
-	if err != nil {
-		return &oauthError{Status: http.StatusInternalServerError, Code: ErrServerError}
-	}
-
-	tokenID, _ := generateState()
-	claims := buildTokenClaims(tokenID, client.ID, client.ID, scope, "", nil)
-
-	result, err := s.Minter.Mint(req.Context(), key, TokenTypeAccessToken, claims)
-	if err != nil {
-		return &oauthError{Status: http.StatusInternalServerError, Code: ErrServerError}
-	}
-
-	return s.writeTokenResponse(resp, result)
-}
-
-func (s *Server) handleDeviceCode(resp http.ResponseWriter, req *http.Request) error {
-	dcs, ok := s.Store.(DeviceCodeStore)
-	if !ok {
-		return &oauthError{Status: http.StatusBadRequest, Code: ErrUnsupportedGrantType}
-	}
-
-	clientID := req.Form.Get("client_id")
-	if clientID == "" {
-		return &oauthError{Status: http.StatusBadRequest, Code: ErrInvalidClient}
-	}
-
-	deviceCode := req.Form.Get("device_code")
-	if deviceCode == "" {
-		return &oauthError{Status: http.StatusBadRequest, Code: ErrInvalidGrant}
-	}
-
-	auth, err := dcs.GetDeviceAuth(req.Context(), deviceCode)
-	if err != nil {
-		return &oauthError{Status: http.StatusBadRequest, Code: ErrInvalidGrant}
-	}
-
-	if auth.ClientID != clientID {
-		return &oauthError{Status: http.StatusBadRequest, Code: ErrInvalidGrant}
-	}
-
-	if time.Now().After(auth.ExpiresAt) {
-		return &oauthError{Status: http.StatusBadRequest, Code: ErrExpiredToken}
-	}
-
-	if !auth.Approved {
-		return &oauthError{Status: http.StatusBadRequest, Code: ErrAuthorizationPending}
-	}
-
-	client, err := s.Clients.GetClient(req.Context(), clientID)
-	if err != nil {
-		return &oauthError{Status: http.StatusBadRequest, Code: ErrInvalidClient}
-	}
-
-	return s.issueTokens(resp, req, client, auth.Subject, auth.Scope, "", "device_code")
-}
-
-func (s *Server) handleTokenExchange(resp http.ResponseWriter, req *http.Request) error {
-	if s.ExchangeValidator == nil {
-		return &oauthError{Status: http.StatusBadRequest, Code: ErrUnsupportedGrantType}
-	}
-
-	client, err := s.authenticateClient(req)
-	if err != nil {
-		return err
-	}
-
-	subjectToken := req.Form.Get("subject_token")
-	if subjectToken == "" {
-		return &oauthError{Status: http.StatusBadRequest, Code: ErrInvalidRequest, Description: "subject_token required"}
-	}
-
-	pubs, err := s.Keys.PublicKeys(req.Context())
-	if err != nil {
-		return &oauthError{Status: http.StatusInternalServerError, Code: ErrServerError}
-	}
-
-	var rawClaims map[string]any
-	for _, pub := range pubs {
-		rawClaims, err = s.ExchangeValidator.Validate(req.Context(), pub.Key, subjectToken)
-		if err == nil {
-			break
+	if requested := splitScope(req.Form.Get("scope")); len(requested) > 0 {
+		// RFC 6749 §6: the new scope may not exceed the original grant.
+		if extra, ok := subsetOf(requested, info.Scope); !ok {
+			return nil, &Error{Code: InvalidScope, Description: fmt.Sprintf("scope %q was not granted", extra)}
 		}
+		scope = requested
 	}
-	if rawClaims == nil {
-		return &oauthError{Status: http.StatusBadRequest, Code: ErrInvalidGrant, Description: "invalid subject_token"}
+	if err := s.authorize(req.Context(), &GrantRequest{Client: client, GrantType: GrantRefreshToken, Scope: scope, GrantedScope: info.Scope}); err != nil {
+		return nil, err
 	}
-
-	info := extractTokenInfo(rawClaims)
 
 	if info.TokenID != "" {
-		revoked, _ := s.Store.IsRevoked(req.Context(), info.TokenID)
-		if revoked {
-			return &oauthError{Status: http.StatusBadRequest, Code: ErrInvalidGrant, Description: "subject_token has been revoked"}
+		if err := s.Store.RevokeToken(req.Context(), info.TokenID); err != nil {
+			return nil, serverError(fmt.Errorf("revoking rotated refresh token %s: %w", info.TokenID, err))
 		}
+	}
+	if err := s.revokeAtSource(req.Context(), TokenUseRefresh, refreshToken); err != nil {
+		return nil, serverError(err)
+	}
+	return s.issue(req.Context(), issuance{
+		client:  client,
+		subject: info.Subject,
+		scope:   scope,
+		grant:   GrantRefreshToken,
+		// The new refresh token keeps the original grant, so narrowing the
+		// access token's scope never strands the client (RFC 6749 §6).
+		refreshScope: info.Scope,
+	})
+}
+
+func (s *Server) clientCredentialsGrant(req *http.Request, client *Client) (*tokenResponse, error) {
+	if client.Public() {
+		return nil, &Error{Code: UnauthorizedClient, Description: "public clients cannot use client_credentials"}
+	}
+	scope := splitScope(req.Form.Get("scope"))
+	if err := s.authorize(req.Context(), &GrantRequest{Client: client, GrantType: GrantClientCredentials, Scope: scope}); err != nil {
+		return nil, err
+	}
+	return s.issue(req.Context(), issuance{
+		client:   client,
+		subject:  client.ID,
+		scope:    scope,
+		grant:    GrantClientCredentials,
+		userless: true,
+	})
+}
+
+func (s *Server) deviceCodeGrant(req *http.Request, client *Client) (*tokenResponse, error) {
+	dcs, ok := s.deviceStore()
+	if !ok {
+		return nil, &Error{Code: UnsupportedGrantType}
+	}
+	deviceCode := req.Form.Get("device_code")
+	if deviceCode == "" {
+		return nil, &Error{Code: InvalidRequest, Description: "device_code required"}
+	}
+	auth, err := dcs.GetDeviceAuth(req.Context(), deviceCode)
+	if err != nil {
+		return nil, &Error{Code: InvalidGrant, Cause: err}
+	}
+	if auth.ClientID != client.ID {
+		return nil, &Error{Code: InvalidGrant, Description: "client mismatch"}
+	}
+	now := time.Now()
+	if now.After(auth.ExpiresAt) {
+		return nil, &Error{Code: ExpiredToken}
+	}
+
+	// RFC 8628 §3.5: a client polling faster than the interval is told to
+	// slow down, and the interval it must respect grows.
+	tooSoon := !auth.LastPolledAt.IsZero() && now.Sub(auth.LastPolledAt) < time.Duration(auth.Interval)*time.Second
+	auth.LastPolledAt = now
+	if tooSoon {
+		auth.Interval += int(devicePollInterval.Seconds())
+	}
+	if err := dcs.SaveDeviceAuth(req.Context(), auth); err != nil {
+		return nil, serverError(fmt.Errorf("recording device poll: %w", err))
+	}
+	if tooSoon {
+		return nil, &Error{Code: SlowDown}
+	}
+	if !auth.Approved {
+		return nil, &Error{Code: AuthorizationPending}
+	}
+
+	if err := s.authorize(req.Context(), &GrantRequest{Client: client, GrantType: GrantDeviceCode, Scope: auth.Scope}); err != nil {
+		return nil, err
+	}
+	// Consume before issuing: if issuance then fails the device restarts
+	// the flow, whereas a code that outlives its tokens could be replayed.
+	if err := dcs.DeleteDeviceAuth(req.Context(), deviceCode); err != nil {
+		return nil, serverError(fmt.Errorf("consuming device code: %w", err))
+	}
+	return s.issue(req.Context(), issuance{
+		client:  client,
+		subject: auth.Subject,
+		scope:   auth.Scope,
+		grant:   GrantDeviceCode,
+	})
+}
+
+func (s *Server) tokenExchangeGrant(req *http.Request, client *Client) (*tokenResponse, error) {
+	if s.ExchangeValidator == nil {
+		return nil, &Error{Code: UnsupportedGrantType}
+	}
+	subjectToken := req.Form.Get("subject_token")
+	if subjectToken == "" {
+		return nil, &Error{Code: InvalidRequest, Description: "subject_token required"}
+	}
+	claims, err := s.ExchangeValidator.ValidateSubjectToken(req.Context(), subjectToken)
+	if err != nil {
+		return nil, &Error{Code: InvalidGrant, Description: "invalid subject_token", Cause: err}
+	}
+	info := extractTokenInfo(claims)
+	if err := s.checkRevoked(req.Context(), info); err != nil {
+		return nil, err
 	}
 
 	scope := info.Scope
-	if requested := req.Form.Get("scope"); requested != "" {
-		scope = strings.Split(requested, " ")
+	if requested := splitScope(req.Form.Get("scope")); len(requested) > 0 {
+		// RFC 8693 §2.1: the exchanged token carries no more than the subject
+		// token did. The guard adds format checks; it never replaces this.
+		if extra, ok := subsetOf(requested, info.Scope); !ok {
+			return nil, &Error{Code: InvalidScope, Description: fmt.Sprintf("scope %q not in subject token", extra)}
+		}
+		scope = requested
 	}
-
 	if s.ExchangeGuard != nil {
 		if err := s.ExchangeGuard.CanExchange(req.Context(), subjectToken, scope, info.Scope); err != nil {
-			return &oauthError{Status: http.StatusBadRequest, Code: ErrInvalidGrant, Description: err.Error()}
-		}
-	} else {
-		if err := defaultScopeCheck(scope, info.Scope); err != nil {
-			return &oauthError{Status: http.StatusBadRequest, Code: ErrInvalidScope, Description: err.Error()}
+			return nil, &Error{Code: InvalidGrant, Description: err.Error()}
 		}
 	}
 
-	audience := client.ID
-	if requested := req.Form.Get("audience"); requested != "" {
-		audience = requested
-	} else if info.Audience != "" {
-		audience = info.Audience
+	audience := req.Form.Get("audience")
+	if err := s.authorize(req.Context(), &GrantRequest{
+		Client:           client,
+		GrantType:        GrantTokenExchange,
+		Scope:            scope,
+		GrantedScope:     info.Scope,
+		Audience:         audience,
+		SubjectTokenType: req.Form.Get("subject_token_type"),
+		SubjectClaims:    claims,
+	}); err != nil {
+		return nil, err
 	}
-
-	_, key, err := s.Keys.CurrentKey(req.Context())
-	if err != nil {
-		return &oauthError{Status: http.StatusInternalServerError, Code: ErrServerError}
+	if audience == "" {
+		audience = client.ID
 	}
 
 	requestedType := req.Form.Get("requested_token_type")
@@ -237,97 +263,187 @@ func (s *Server) handleTokenExchange(resp http.ResponseWriter, req *http.Request
 		requestedType = TokenTypeAccessToken
 	}
 
-	tokenID, _ := generateState()
-	claims := buildTokenClaims(tokenID, info.Subject, audience, scope, "", nil)
-
-	// Pass through non-standard form parameters as claims so minters
-	// can route and include them (e.g. build_id for build tokens).
-	standard := map[string]bool{
-		"grant_type": true, "subject_token": true, "subject_token_type": true,
-		"requested_token_type": true, "audience": true, "scope": true,
-		"client_id": true, "client_secret": true,
-	}
-	for k, vs := range req.Form {
-		if !standard[k] && len(vs) > 0 {
-			claims[k] = vs[0]
+	// Only the parameters the application named are carried into the
+	// token, and never under a reserved claim name.
+	extra := map[string]any{}
+	for _, name := range s.ExchangeClaims {
+		if v := req.Form.Get(name); v != "" && !reservedClaims[name] {
+			extra[name] = v
 		}
 	}
 
-	result, err := s.Minter.Mint(req.Context(), key, requestedType, claims)
-	if err != nil {
-		return &oauthError{Status: http.StatusBadRequest, Code: ErrInvalidRequest, Description: "unsupported requested_token_type"}
-	}
-
-	_ = s.Store.RegisterToken(req.Context(), &TokenRecord{
-		TokenID:  tokenID,
-		Subject:  info.Subject,
-		ClientID: client.ID,
-		Scope:    scope,
-		Grant:    "token-exchange",
-		IssuedAt: time.Now(),
+	return s.issue(req.Context(), issuance{
+		client:    client,
+		subject:   info.Subject,
+		scope:     scope,
+		grant:     GrantTokenExchange,
+		audience:  audience,
+		extra:     extra,
+		tokenType: requestedType,
+		userless:  true,
 	})
-
-	return s.writeTokenResponse(resp, result)
 }
 
-func (s *Server) issueTokens(resp http.ResponseWriter, req *http.Request, client *Client, subject string, scope []string, nonce string, grant string) error {
-	user, err := s.Store.GetUser(req.Context(), subject)
-	if err != nil {
-		return &oauthError{Status: http.StatusInternalServerError, Code: ErrServerError}
-	}
-
-	userClaims := filterClaims(user.Claims, scope)
-
-	_, key, err := s.Keys.CurrentKey(req.Context())
-	if err != nil {
-		return &oauthError{Status: http.StatusInternalServerError, Code: ErrServerError}
-	}
-
-	tokenID, _ := generateState()
-	claims := buildTokenClaims(tokenID, subject, client.ID, scope, nonce, userClaims)
-
-	result, err := s.Minter.Mint(req.Context(), key, TokenTypeAccessToken, claims)
-	if err != nil {
-		return &oauthError{Status: http.StatusInternalServerError, Code: ErrServerError}
-	}
-
-	_ = s.Store.RegisterToken(req.Context(), &TokenRecord{
-		TokenID:  tokenID,
-		Subject:  subject,
-		ClientID: client.ID,
-		Scope:    scope,
-		Grant:    grant,
-		IssuedAt: time.Now(),
-	})
-
-	return s.writeTokenResponse(resp, result)
+// issuance is everything issue needs to mint a token response.
+type issuance struct {
+	client  *Client
+	subject string
+	scope   []string
+	nonce   string
+	grant   string
+	// audience overrides the client ID as the token audience.
+	audience string
+	// extra claims, added before the reserved ones so they cannot
+	// override them.
+	extra map[string]any
+	// userless issuance (client credentials, token exchange) adds no user
+	// claims and mints no ID or refresh token.
+	userless bool
+	// tokenType, when set, mints exactly one token of that type URI
+	// instead of the access/ID/refresh set (token exchange).
+	tokenType string
+	// refreshScope, when set, is the scope of the refresh token instead
+	// of scope (refresh rotation after narrowing).
+	refreshScope []string
 }
 
-func (s *Server) writeTokenResponse(resp http.ResponseWriter, result any) error {
-	resp.Header().Set("Content-Type", "application/json")
-	resp.Header().Set("Cache-Control", "no-store")
-	resp.Header().Set("Pragma", "no-cache")
-	return json.NewEncoder(resp).Encode(result)
-}
-
-func defaultScopeCheck(requested, granted []string) error {
-	allowed := make(map[string]bool, len(granted))
-	for _, s := range granted {
-		allowed[s] = true
+// issue mints the tokens, registers them, and only then returns them: a
+// token the store does not know about could never be revoked.
+func (s *Server) issue(ctx context.Context, iss issuance) (*tokenResponse, error) {
+	var userClaims map[string]any
+	if !iss.userless {
+		user, err := s.Store.GetUser(ctx, iss.subject)
+		if err != nil {
+			return nil, serverError(fmt.Errorf("loading user %s: %w", iss.subject, err))
+		}
+		userClaims = filterClaims(user.Claims, iss.scope)
 	}
-	for _, s := range requested {
-		if !allowed[s] {
-			return fmt.Errorf("scope %q not in original token", s)
+
+	kid, key, err := s.Keys.CurrentKey(ctx)
+	if err != nil {
+		return nil, serverError(fmt.Errorf("loading signing key: %w", err))
+	}
+	tokenID, err := generateToken()
+	if err != nil {
+		return nil, serverError(err)
+	}
+
+	audience := iss.audience
+	if audience == "" {
+		audience = iss.client.ID
+	}
+	base := map[string]any{}
+	for k, v := range iss.extra {
+		base[k] = v
+	}
+	for k, v := range userClaims {
+		base[k] = v
+	}
+	base["jti"] = tokenID
+	base["sub"] = iss.subject
+	base["aud"] = audience
+	base["client_id"] = iss.client.ID // RFC 9068 §2.2: who the token was issued to
+	base["scope"] = iss.scope
+	if iss.nonce != "" {
+		base["nonce"] = iss.nonce
+	}
+	claimsFor := func(use string, tokenID string, scope []string) map[string]any {
+		claims := make(map[string]any, len(base)+1)
+		for k, v := range base {
+			claims[k] = v
+		}
+		claims[ClaimTokenUse] = use
+		claims["jti"] = tokenID
+		claims["scope"] = scope
+		return claims
+	}
+	records := []*TokenRecord{{
+		TokenID: tokenID, Subject: iss.subject, ClientID: iss.client.ID,
+		Scope: iss.scope, Grant: iss.grant, Use: TokenUseAccess, IssuedAt: time.Now(),
+	}}
+
+	set := &tokenResponse{TokenType: "Bearer", Scope: joinScope(iss.scope)}
+
+	if iss.tokenType != "" {
+		use, minter, err := s.minterForType(iss.tokenType)
+		if err != nil {
+			return nil, err
+		}
+		token, ttl, err := minter.Mint(ctx, kid, key, iss.tokenType, claimsFor(use, tokenID, iss.scope))
+		if err != nil {
+			return nil, serverError(fmt.Errorf("minting %s: %w", iss.tokenType, err))
+		}
+		set.AccessToken = token
+		set.ExpiresIn = int(ttl.Seconds())
+		set.IssuedTokenType = iss.tokenType
+		if t, ok := minter.(TokenTyper); ok {
+			set.IssuedTokenType = t.TokenTypeURI()
+		}
+	} else {
+		token, ttl, err := s.AccessTokens.Mint(ctx, kid, key, TokenTypeAccessToken, claimsFor(TokenUseAccess, tokenID, iss.scope))
+		if err != nil {
+			return nil, serverError(fmt.Errorf("minting access token: %w", err))
+		}
+		set.AccessToken = token
+		set.ExpiresIn = int(ttl.Seconds())
+
+		if !iss.userless && s.IDTokens != nil && containsScope(iss.scope, "openid") {
+			token, _, err := s.IDTokens.Mint(ctx, kid, key, TokenTypeIDToken, claimsFor(TokenUseID, tokenID, iss.scope))
+			if err != nil {
+				return nil, serverError(fmt.Errorf("minting ID token: %w", err))
+			}
+			set.IDToken = token
+		}
+		refreshScope := iss.refreshScope
+		if refreshScope == nil {
+			refreshScope = iss.scope
+		}
+		if !iss.userless && s.RefreshTokens != nil && containsScope(refreshScope, "offline_access") {
+			// Its own record: revoking it on rotation must not revoke the
+			// access token that is still in use.
+			refreshID, err := generateToken()
+			if err != nil {
+				return nil, serverError(err)
+			}
+			token, _, err := s.RefreshTokens.Mint(ctx, kid, key, TokenTypeRefreshToken, claimsFor(TokenUseRefresh, refreshID, refreshScope))
+			if err != nil {
+				return nil, serverError(fmt.Errorf("minting refresh token: %w", err))
+			}
+			set.RefreshToken = token
+			records = append(records, &TokenRecord{
+				TokenID: refreshID, Subject: iss.subject, ClientID: iss.client.ID,
+				Scope: refreshScope, Grant: iss.grant, Use: TokenUseRefresh, IssuedAt: time.Now(),
+			})
 		}
 	}
-	return nil
-}
 
-func containsScope(scopes []string, target string) bool {
-	for _, s := range scopes {
-		if s == target {
-			return true
+	for _, record := range records {
+		if err := s.Store.RegisterToken(ctx, record); err != nil {
+			return nil, serverError(fmt.Errorf("registering token %s: %w", record.TokenID, err))
 		}
 	}
-	return false
+	return set, nil
+}
+
+// minterForType picks the minter and token use for a requested token type
+// URI of a token exchange.
+func (s *Server) minterForType(uri string) (string, TokenMinter, error) {
+	var use string
+	var minter TokenMinter
+	switch uri {
+	case TokenTypeAccessToken, TokenTypeJWT:
+		use, minter = TokenUseAccess, s.AccessTokens
+	case TokenTypeIDToken:
+		use, minter = TokenUseID, s.IDTokens
+	case TokenTypeRefreshToken:
+		use, minter = TokenUseRefresh, s.RefreshTokens
+	default:
+		// An application-defined URI is served by AccessTokens, which is a
+		// RoutingMinter in that case.
+		use, minter = TokenUseAccess, s.AccessTokens
+	}
+	if minter == nil {
+		return "", nil, &Error{Code: InvalidRequest, Description: "unsupported requested_token_type"}
+	}
+	return use, minter, nil
 }

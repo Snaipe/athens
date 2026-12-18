@@ -3,6 +3,9 @@
 // Use of this source code is governed by the MIT license that can be
 // found in the LICENSE file.
 
+// Package opaque mints random tokens whose claims live in the
+// application's store. They are the usual choice for refresh tokens,
+// which must be revocable at the source.
 package opaque
 
 import (
@@ -10,95 +13,88 @@ import (
 	"crypto"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"fmt"
-	"strings"
 	"time"
 )
 
-// Store persists opaque token claims. The consumer implements this
-// on the same backing store used for the rest of their application.
+// DefaultTTL is the token lifetime when Config.TTL is zero.
+const DefaultTTL = time.Hour
+
+// TokenTypeURI is the RFC 8693 token type of the tokens this minter
+// issues: an opaque access token.
+const TokenTypeURI = "urn:ietf:params:oauth:token-type:access_token"
+
+// Store persists opaque token claims. The application implements it on
+// the same backing store as the rest of its state.
 type Store interface {
+	// SaveToken records the claims under token until expiresAt.
 	SaveToken(ctx context.Context, token string, claims map[string]any, expiresAt time.Time) error
-	GetToken(ctx context.Context, token string) (map[string]any, error)
+	// GetToken returns the claims and expiry recorded for token. When it
+	// is not stored the error must be one athens.IsUnknownToken recognises
+	// (athens.UnknownToken builds one). The minter checks the expiry
+	// itself.
+	GetToken(ctx context.Context, token string) (claims map[string]any, expiresAt time.Time, err error)
+	// DeleteToken removes the record. When there is none the error must be
+	// one athens.IsUnknownToken recognises.
 	DeleteToken(ctx context.Context, token string) error
 }
 
+// Config configures a Minter.
 type Config struct {
+	// Store is required.
 	Store Store
-	TTL   time.Duration
+	// TTL is the token lifetime. Defaults to DefaultTTL.
+	TTL time.Duration
 }
 
+// Minter mints, validates and revokes opaque tokens.
 type Minter struct {
 	store Store
 	ttl   time.Duration
 }
 
+// New returns a Minter for cfg. It panics when cfg.Store is nil, which
+// is a programming error visible at startup.
 func New(cfg Config) *Minter {
+	if cfg.Store == nil {
+		panic("opaque: Config.Store is required")
+	}
 	if cfg.TTL == 0 {
-		cfg.TTL = 1 * time.Hour
+		cfg.TTL = DefaultTTL
 	}
 	return &Minter{store: cfg.Store, ttl: cfg.TTL}
 }
 
-type Result struct {
-	AccessToken     string `json:"access_token"`
-	IssuedTokenType string `json:"issued_token_type,omitempty"`
-	TokenType       string `json:"token_type"`
-	ExpiresIn       int    `json:"expires_in,omitempty"`
-	Scope           string `json:"scope,omitempty"`
-}
+// TokenTypeURI reports TokenTypeURI.
+func (m *Minter) TokenTypeURI() string { return TokenTypeURI }
 
-func (r Result) Token() string      { return r.AccessToken }
-func (r Result) TTL() time.Duration { return time.Duration(r.ExpiresIn) * time.Second }
-func (r Result) URI() string        { return "urn:ietf:params:oauth:token-type:access_token" }
-
-func (m *Minter) Mint(ctx context.Context, _ crypto.Signer, tokenType string, claims map[string]any) (any, error) {
+// Mint stores claims under a fresh random token.
+func (m *Minter) Mint(ctx context.Context, _ string, _ crypto.Signer, _ string, claims map[string]any) (string, time.Duration, error) {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
-		return nil, fmt.Errorf("generating token: %w", err)
+		return "", 0, fmt.Errorf("generating token: %w", err)
 	}
 	token := base64.RawURLEncoding.EncodeToString(b)
-
 	if err := m.store.SaveToken(ctx, token, claims, time.Now().Add(m.ttl)); err != nil {
-		return nil, fmt.Errorf("saving token: %w", err)
+		return "", 0, fmt.Errorf("saving token: %w", err)
 	}
-
-	return Result{
-		AccessToken:     token,
-		IssuedTokenType: "urn:ietf:params:oauth:token-type:access_token",
-		TokenType:       "Bearer",
-		ExpiresIn:       int(m.ttl.Seconds()),
-		Scope:           joinScope(claims["scope"]),
-	}, nil
+	return token, m.ttl, nil
 }
 
-func joinScope(v any) string {
-	switch s := v.(type) {
-	case []string:
-		return strings.Join(s, " ")
-	case []any:
-		parts := make([]string, 0, len(s))
-		for _, v := range s {
-			if str, ok := v.(string); ok {
-				parts = append(parts, str)
-			}
-		}
-		return strings.Join(parts, " ")
-	case string:
-		return s
-	default:
-		return ""
-	}
-}
-
-func (m *Minter) Validate(ctx context.Context, _ crypto.PublicKey, token string) (map[string]any, error) {
-	claims, err := m.store.GetToken(ctx, token)
+// Validate looks the token up and refuses it once expired.
+func (m *Minter) Validate(ctx context.Context, _ map[string]crypto.PublicKey, token string) (map[string]any, error) {
+	claims, expiresAt, err := m.store.GetToken(ctx, token)
 	if err != nil {
-		return nil, fmt.Errorf("invalid token")
+		return nil, fmt.Errorf("looking up token: %w", err)
+	}
+	if !expiresAt.IsZero() && time.Now().After(expiresAt) {
+		return nil, errors.New("token expired")
 	}
 	return claims, nil
 }
 
+// Revoke deletes the token's record. It implements athens.TokenRevoker.
 func (m *Minter) Revoke(ctx context.Context, token string) error {
 	return m.store.DeleteToken(ctx, token)
 }

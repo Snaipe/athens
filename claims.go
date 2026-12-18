@@ -7,6 +7,8 @@ package athens
 
 import "strings"
 
+// scopeClaims maps the standard OpenID Connect scopes to the claims they
+// release (OpenID Connect Core 1.0 §5.4).
 var scopeClaims = map[string][]string{
 	"profile": {"name", "family_name", "given_name", "middle_name", "nickname", "preferred_username", "profile", "picture", "website", "gender", "birthdate", "zoneinfo", "locale", "updated_at"},
 	"email":   {"email", "email_verified"},
@@ -14,14 +16,13 @@ var scopeClaims = map[string][]string{
 	"address": {"address"},
 }
 
+// filterClaims keeps the claims the scope releases. It is also the guard
+// that keeps upstream iss, sub, aud and exp out of Athens' own tokens:
+// only the names in scopeClaims pass.
 func filterClaims(claims map[string]any, scopes []string) map[string]any {
 	result := map[string]any{}
 	for _, scope := range scopes {
-		keys, ok := scopeClaims[scope]
-		if !ok {
-			continue
-		}
-		for _, key := range keys {
+		for _, key := range scopeClaims[scope] {
 			if v, ok := claims[key]; ok {
 				result[key] = v
 			}
@@ -30,43 +31,59 @@ func filterClaims(claims map[string]any, scopes []string) map[string]any {
 	return result
 }
 
-func buildTokenClaims(tokenID, subject, audience string, scope []string, nonce string, userClaims map[string]any) map[string]any {
-	claims := map[string]any{
-		"jti":   tokenID,
-		"sub":   subject,
-		"aud":   audience,
-		"scope": scope,
-	}
-	if nonce != "" {
-		claims["nonce"] = nonce
-	}
-	for k, v := range userClaims {
-		claims[k] = v
-	}
-	return claims
+// reservedClaims are set by Athens or the minter and are never taken
+// from a client's request.
+var reservedClaims = map[string]bool{
+	"jti": true, "sub": true, "aud": true, "iss": true, "exp": true, "iat": true,
+	"nbf": true, "scope": true, "nonce": true, "client_id": true, ClaimTokenUse: true,
 }
 
-type validatedToken struct {
+// tokenInfo is what Athens reads back out of a validated token.
+type tokenInfo struct {
 	TokenID  string
 	Subject  string
 	Audience string
+	ClientID string
 	Scope    []string
+	Use      string
 }
 
-func extractTokenInfo(claims map[string]any) validatedToken {
-	t := validatedToken{}
+func extractTokenInfo(claims map[string]any) tokenInfo {
+	t := tokenInfo{}
 	t.TokenID, _ = claims["jti"].(string)
 	t.Subject, _ = claims["sub"].(string)
-	t.Audience, _ = claims["aud"].(string)
+	t.Use, _ = claims[ClaimTokenUse].(string)
+	t.ClientID, _ = claims["client_id"].(string)
 	t.Scope = extractScope(claims["scope"])
+	switch aud := claims["aud"].(type) {
+	case string:
+		t.Audience = aud
+	case []any:
+		// Foreign tokens often carry aud as an array; a single-element
+		// array is the common case and the only one with one answer.
+		if len(aud) == 1 {
+			t.Audience, _ = aud[0].(string)
+		}
+	case []string:
+		if len(aud) == 1 {
+			t.Audience = aud[0]
+		}
+	}
 	return t
 }
 
-func joinScope(v any) string {
-	scopes := extractScope(v)
-	return strings.Join(scopes, " ")
+// splitScope parses a scope parameter. Unlike strings.Split, an empty
+// parameter yields nil rather than [""].
+func splitScope(s string) []string {
+	return strings.Fields(s)
 }
 
+func joinScope(v any) string {
+	return strings.Join(extractScope(v), " ")
+}
+
+// extractScope reads a scope claim in any of the shapes a minter may
+// round-trip it: a string slice, a JSON array, or a space-separated string.
 func extractScope(v any) []string {
 	switch s := v.(type) {
 	case []string:
@@ -80,11 +97,26 @@ func extractScope(v any) []string {
 		}
 		return result
 	case string:
-		if s == "" {
-			return nil
-		}
-		return strings.Split(s, " ")
+		return splitScope(s)
 	default:
 		return nil
 	}
+}
+
+func subsetOf(requested, granted []string) (string, bool) {
+	for _, s := range requested {
+		if !containsScope(granted, s) {
+			return s, false
+		}
+	}
+	return "", true
+}
+
+func containsScope(scopes []string, target string) bool {
+	for _, s := range scopes {
+		if s == target {
+			return true
+		}
+	}
+	return false
 }

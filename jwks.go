@@ -180,19 +180,20 @@ func parseJWK(k JWK) (crypto.PublicKey, error) {
 func (s *Server) getJWKS(resp http.ResponseWriter, req *http.Request) error {
 	pubs, err := s.Keys.PublicKeys(req.Context())
 	if err != nil {
-		return err
+		return serverError(fmt.Errorf("loading public keys: %w", err))
 	}
 
 	set := JWKSet{Keys: make([]JWK, 0, len(pubs))}
 	for _, pub := range pubs {
 		k, err := MarshalJWK(pub)
 		if err != nil {
-			return err
+			return serverError(fmt.Errorf("encoding key %s: %w", pub.KID, err))
 		}
 		set.Keys = append(set.Keys, k)
 	}
 
-	resp.Header().Set("Content-Type", "application/json")
+	// Clients may cache the set for an hour because a retired key stays
+	// published for RetireAfter, far longer than that, after it last signed.
 	resp.Header().Set("Cache-Control", "public, max-age=3600")
-	return json.NewEncoder(resp).Encode(&set)
+	return writeJSON(resp, req, http.StatusOK, &set)
 }

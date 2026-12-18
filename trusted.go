@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,175 +19,230 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 )
 
-// TrustedIssuer validates tokens from a trusted OIDC issuer by fetching
-// their JWKS via standard OIDC discovery. No federation required — just
-// standard /.well-known/openid-configuration → jwks_uri → keys.
+// Defaults of TrustedIssuer.
+const (
+	DefaultKeyCacheTTL     = time.Hour
+	DefaultMaxDocumentSize = 1 << 20 // a JWKS of a few keys is under 4 KiB
+	DefaultFetchTimeout    = 10 * time.Second
+)
+
+// TrustedIssuer validates tokens from one OIDC issuer by fetching its JWKS
+// through standard discovery. It implements SubjectTokenValidator; set it
+// as Server.ExchangeValidator. The zero value is not usable; Issuer is
+// required and the other fields have defaults.
 type TrustedIssuer struct {
-	issuer    string
-	client    *http.Client
-	mu        sync.RWMutex
+	// Issuer is the issuer URL, compared with the token's iss claim before
+	// any network request is made.
+	Issuer string
+	// Client performs the discovery and JWKS requests. Nil means a client
+	// with DefaultFetchTimeout.
+	Client *http.Client
+	// CacheTTL is how long a fetched key set is reused. Defaults to
+	// DefaultKeyCacheTTL.
+	CacheTTL time.Duration
+	// MaxDocumentSize bounds the discovery and JWKS documents. Defaults
+	// to DefaultMaxDocumentSize.
+	MaxDocumentSize int64
+	// Audiences, when set, are the aud values a subject token must carry.
+	// Empty accepts any audience: every token the issuer ever issued to
+	// any of its clients can then be exchanged here, which is right only
+	// when the issuer exists for this server. Set it, or check
+	// GrantRequest.SubjectClaims in a Policy.
+	Audiences []string
+
+	mu        sync.Mutex
 	keys      []crypto.PublicKey
 	fetchedAt time.Time
-	cacheTTL  time.Duration
-	refreshed bool // true if we already force-refreshed within this cache window
+	refreshed bool // one forced refresh per cache window, on a key the set lacks
 }
 
-// NewTrustedIssuer creates a validator that trusts tokens from the given
-// OIDC issuer. Keys are fetched lazily and cached.
+// NewTrustedIssuer returns a TrustedIssuer for issuer with default
+// settings.
 func NewTrustedIssuer(issuer string) *TrustedIssuer {
-	return &TrustedIssuer{
-		issuer:   issuer,
-		client:   http.DefaultClient,
-		cacheTTL: 1 * time.Hour,
+	return &TrustedIssuer{Issuer: issuer}
+}
+
+// client is Client, or a default that follows redirects only to https.
+// A caller-supplied Client decides its own redirect policy.
+func (t *TrustedIssuer) client() *http.Client {
+	if t.Client != nil {
+		return t.Client
+	}
+	return &http.Client{
+		Timeout: DefaultFetchTimeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if req.URL.Scheme != "https" {
+				return fmt.Errorf("refusing redirect to %s: https required", req.URL)
+			}
+			if len(via) >= 3 {
+				return errors.New("too many redirects")
+			}
+			return nil
+		},
 	}
 }
 
-func (t *TrustedIssuer) Validate(ctx context.Context, _ crypto.PublicKey, token string) (map[string]any, error) {
-	// Parse without verification to check issuer matches
-	parser := jwt.NewParser(jwt.WithoutClaimsValidation())
-	unverified, _, err := parser.ParseUnverified(token, jwt.MapClaims{})
+func (t *TrustedIssuer) cacheTTL() time.Duration {
+	if t.CacheTTL != 0 {
+		return t.CacheTTL
+	}
+	return DefaultKeyCacheTTL
+}
+
+func (t *TrustedIssuer) maxDocumentSize() int64 {
+	if t.MaxDocumentSize != 0 {
+		return t.MaxDocumentSize
+	}
+	return DefaultMaxDocumentSize
+}
+
+// ValidateSubjectToken implements SubjectTokenValidator.
+func (t *TrustedIssuer) ValidateSubjectToken(ctx context.Context, token string) (map[string]any, error) {
+	// Read the issuer without verifying, so a token for another issuer
+	// costs no network round trip; the verified claims are read again
+	// after the signature check.
+	unverified, _, err := jwt.NewParser(jwt.WithoutClaimsValidation()).ParseUnverified(token, jwt.MapClaims{})
 	if err != nil {
 		return nil, fmt.Errorf("parsing token: %w", err)
 	}
-	claims, ok := unverified.Claims.(jwt.MapClaims)
-	if !ok {
-		return nil, fmt.Errorf("unexpected claims type")
-	}
-	iss, _ := claims["iss"].(string)
-	if iss != t.issuer {
-		return nil, fmt.Errorf("issuer mismatch: got %s, want %s", iss, t.issuer)
+	iss, _ := unverified.Claims.(jwt.MapClaims)["iss"].(string)
+	if iss != t.Issuer {
+		return nil, fmt.Errorf("issuer mismatch: got %q, want %q", iss, t.Issuer)
 	}
 
-	keys, err := t.getKeys(ctx)
+	keys, err := t.cachedKeys(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("fetching keys for %s: %w", t.issuer, err)
+		return nil, fmt.Errorf("fetching keys for %s: %w", t.Issuer, err)
+	}
+	opts := []jwt.ParserOption{jwt.WithIssuer(t.Issuer)}
+	for _, aud := range t.Audiences {
+		opts = append(opts, jwt.WithAudience(aud))
+	}
+	claims, err := verifyJWT(token, keys, opts...)
+	if err == nil {
+		return claims, nil
 	}
 
-	if result, err := t.tryValidate(token, keys); err == nil {
-		return result, nil
+	// The issuer may have rotated: refresh once per cache window and retry.
+	keys, refreshed, rerr := t.refreshKeys(ctx)
+	if rerr != nil {
+		return nil, fmt.Errorf("refreshing keys for %s: %w", t.Issuer, rerr)
 	}
-
-	// Key rotation: force refresh and retry, but only once per cache window
-	t.mu.RLock()
-	alreadyRefreshed := t.refreshed
-	t.mu.RUnlock()
-
-	if alreadyRefreshed {
-		return nil, fmt.Errorf("token validation failed (keys already refreshed this cycle)")
+	if !refreshed {
+		return nil, err
 	}
-
-	keys, err = t.refreshKeys(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("refreshing keys for %s: %w", t.issuer, err)
-	}
-
-	return t.tryValidate(token, keys)
+	return verifyJWT(token, keys, opts...)
 }
 
-func (t *TrustedIssuer) tryValidate(token string, keys []crypto.PublicKey) (map[string]any, error) {
-	var lastErr error
-	for _, key := range keys {
-		parsed, err := jwt.Parse(token, func(tok *jwt.Token) (any, error) {
-			return key, nil
-		})
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if !parsed.Valid {
-			lastErr = fmt.Errorf("invalid token")
-			continue
-		}
-		result, ok := parsed.Claims.(jwt.MapClaims)
-		if !ok {
-			lastErr = fmt.Errorf("unexpected claims type")
-			continue
-		}
-		return map[string]any(result), nil
+func (t *TrustedIssuer) cachedKeys(ctx context.Context) ([]crypto.PublicKey, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.keys != nil && time.Since(t.fetchedAt) < t.cacheTTL() {
+		return t.keys, nil
 	}
-	return nil, fmt.Errorf("no key matched: %w", lastErr)
-}
-
-func (t *TrustedIssuer) refreshKeys(ctx context.Context) ([]crypto.PublicKey, error) {
 	keys, err := t.fetchKeys(ctx)
 	if err != nil {
 		return nil, err
 	}
-	t.mu.Lock()
-	t.keys = keys
-	t.fetchedAt = time.Now()
-	t.refreshed = true
-	t.mu.Unlock()
+	t.keys, t.fetchedAt, t.refreshed = keys, time.Now(), false
 	return keys, nil
 }
 
-func (t *TrustedIssuer) getKeys(ctx context.Context) ([]crypto.PublicKey, error) {
-	t.mu.RLock()
-	if t.keys != nil && time.Since(t.fetchedAt) < t.cacheTTL {
-		keys := t.keys
-		t.mu.RUnlock()
-		return keys, nil
+// refreshKeys forces a fetch unless one was already forced in this cache
+// window, so a flood of bad tokens cannot turn into a flood of fetches.
+func (t *TrustedIssuer) refreshKeys(ctx context.Context) ([]crypto.PublicKey, bool, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.refreshed {
+		return t.keys, false, nil
 	}
-	t.mu.RUnlock()
-
 	keys, err := t.fetchKeys(ctx)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-
-	t.mu.Lock()
-	t.keys = keys
-	t.fetchedAt = time.Now()
-	t.refreshed = false // new cache window, allow one refresh again
-	t.mu.Unlock()
-
-	return keys, nil
+	t.keys, t.fetchedAt, t.refreshed = keys, time.Now(), true
+	return keys, true, nil
 }
 
 func (t *TrustedIssuer) fetchKeys(ctx context.Context) ([]crypto.PublicKey, error) {
-	// Fetch OIDC discovery
-	discoURL := t.issuer + "/.well-known/openid-configuration"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, discoURL, nil)
+	disco, err := t.fetch(ctx, t.Issuer+"/.well-known/openid-configuration")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("discovery: %w", err)
 	}
-	resp, err := t.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("discovery returned %d", resp.StatusCode)
-	}
-
-	var disco struct {
+	var doc struct {
+		Issuer  string `json:"issuer"`
 		JWKSURI string `json:"jwks_uri"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&disco); err != nil {
-		return nil, err
+	if err := json.Unmarshal(disco, &doc); err != nil {
+		return nil, fmt.Errorf("discovery: %w", err)
 	}
-	if disco.JWKSURI == "" {
-		return nil, fmt.Errorf("no jwks_uri in discovery")
+	if doc.Issuer != t.Issuer {
+		// OpenID Connect Discovery §4.3: the document must name the issuer
+		// it was fetched for.
+		return nil, fmt.Errorf("discovery: document issuer %q is not %q", doc.Issuer, t.Issuer)
 	}
+	if doc.JWKSURI == "" {
+		return nil, errors.New("discovery: no jwks_uri")
+	}
+	body, err := t.fetch(ctx, doc.JWKSURI)
+	if err != nil {
+		return nil, fmt.Errorf("jwks: %w", err)
+	}
+	return ParseJWKS(body)
+}
 
-	// Fetch JWKS
-	req, err = http.NewRequestWithContext(ctx, http.MethodGet, disco.JWKSURI, nil)
+func (t *TrustedIssuer) fetch(ctx context.Context, url string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
-	resp, err = t.client.Do(req)
+	req.Header.Set("Accept", "application/json")
+	resp, err := t.client().Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("jwks returned %d", resp.StatusCode)
+		return nil, fmt.Errorf("%s returned %d", url, resp.StatusCode)
 	}
-
-	body, err := io.ReadAll(resp.Body)
+	limit := t.maxDocumentSize()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return nil, err
 	}
+	if int64(len(body)) > limit {
+		return nil, fmt.Errorf("%s: document exceeds %d bytes", url, limit)
+	}
+	return body, nil
+}
 
-	return ParseJWKS(body)
+var errNoKeys = errors.New("no public keys")
+
+// verifyJWT verifies token against each key, pinning the signing method
+// to the key's type so that a token cannot choose its own algorithm.
+func verifyJWT(token string, keys []crypto.PublicKey, opts ...jwt.ParserOption) (map[string]any, error) {
+	if len(keys) == 0 {
+		return nil, errNoKeys
+	}
+	var errs []error
+	for _, key := range keys {
+		method, err := signingMethodFor(key)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		keyOpts := append([]jwt.ParserOption{jwt.WithValidMethods([]string{method}), jwt.WithExpirationRequired()}, opts...)
+		parsed, err := jwt.Parse(token, func(*jwt.Token) (any, error) { return key, nil }, keyOpts...)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		claims, ok := parsed.Claims.(jwt.MapClaims)
+		if !ok {
+			errs = append(errs, errors.New("unexpected claims type"))
+			continue
+		}
+		return map[string]any(claims), nil
+	}
+	return nil, fmt.Errorf("no key verified the token: %w", errors.Join(errs...))
 }

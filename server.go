@@ -7,34 +7,183 @@ package athens
 
 import (
 	"context"
+	"crypto"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"math/big"
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
+	"slices"
 	"strings"
 	"time"
 
 	"snai.pe/go-htutil"
 )
 
-type httpError struct {
-	Status  int    `json:"-"`
-	Message string `json:"message,omitempty"`
+// Lifetimes of the short-lived artefacts of the authorization flow. The
+// pending session covers a round trip through the upstream provider,
+// which may involve a human; the code is redeemed by software right after
+// the callback and RFC 6749 §4.1.2 recommends at most 10 minutes.
+const (
+	pendingAuthLifetime = 10 * time.Minute
+	authCodeLifetime    = 5 * time.Minute
+)
+
+// DefaultReadHeaderTimeout is set on Server.HTTPServer by Serve when the
+// caller left it zero, because a zero value means no limit and one slow
+// client per connection can then hold it open forever.
+const DefaultReadHeaderTimeout = 10 * time.Second
+
+// Server is an OAuth 2.0 and OpenID Connect authorization server. Every
+// field except Logger, Policy, IDTokens, RefreshTokens, ExchangeValidator,
+// ExchangeGuard, UserInfo and DeviceVerificationURI is required.
+//
+// The handler serves its endpoints at absolute paths (/authorize,
+// /oauth/token, ...) relative to the mux it is mounted on. OpenIDConfig.
+// Issuer must be the public URL at which those paths are reachable; mount
+// behind http.StripPrefix when Issuer has a path.
+type Server struct {
+	// HTTPServer is the server Serve runs. Set its timeouts; Serve fills in
+	// ReadHeaderTimeout with DefaultReadHeaderTimeout when it is zero.
+	HTTPServer http.Server
+	// OpenIDConfig is the discovery document. Issuer is required; endpoint
+	// URLs left empty are derived from it.
+	OpenIDConfig OpenIDConfiguration
+	// Logger receives one line per request and the cause of every server
+	// error. Nil means slog.Default.
+	Logger *slog.Logger
+
+	// Connectors are the upstream identity providers users log in with.
+	Connectors []ConnectorConfig
+	// Clients looks up registered clients. When it also implements
+	// ClientRegistrar, the RFC 7591/7592 registration endpoints are served.
+	Clients ClientStore
+	// Policy decides what each client may do. Nil means DefaultPolicy.
+	Policy Policy
+
+	// AccessTokens mints access tokens. Use RoutingMinter to issue
+	// different formats to different audiences.
+	AccessTokens TokenMinter
+	// IDTokens mints ID tokens when the "openid" scope is granted. Nil
+	// disables ID tokens. It must produce JWTs.
+	IDTokens TokenMinter
+	// RefreshTokens mints refresh tokens when the "offline_access" scope is
+	// granted. Nil disables refresh tokens.
+	RefreshTokens TokenMinter
+	// Validator parses and verifies this server's own tokens, of every
+	// role and format, for the refresh grant, userinfo, introspection and
+	// revocation. The token's role is read from its token_use claim, so
+	// one validator serves all three roles. Nil means the minters above
+	// that implement TokenValidator, tried in order. Set it when tokens of
+	// a format you no longer mint are still in flight, or when more
+	// formats must be accepted than are minted: MultiValidator chains
+	// validators. When it implements TokenRevoker, revocation at the
+	// source goes through it.
+	Validator TokenValidator
+
+	// ExchangeValidator verifies the subject tokens of the token exchange
+	// grant (RFC 8693). Nil disables the grant.
+	ExchangeValidator SubjectTokenValidator
+	// ExchangeGuard adds token-format checks to the exchange. Nil means
+	// the requested scope must be a subset of the subject token's.
+	ExchangeGuard ExchangeGuard
+	// ExchangeClaims names form parameters of a token exchange request
+	// that are copied into the issued token's claims, for minters that
+	// route or embed them. Reserved claim names are never copied.
+	ExchangeClaims []string
+
+	// UserInfo overrides the userinfo endpoint. Nil serves the user's
+	// stored claims filtered by scope.
+	UserInfo UserInfoProvider
+	// Keys supplies signing keys and the JWKS.
+	Keys KeyManager
+	// Store persists codes, sessions, token status and users.
+	Store Store
+	// DeviceVerificationURI is the application's page where a user enters
+	// a device user code (RFC 8628 §3.2). The device flow is served only
+	// when it is set and Store implements DeviceCodeStore.
+	DeviceVerificationURI string
 }
 
-func (e *httpError) Error() string {
-	return e.Message
-}
-
-func newHTTPError(status int, e error) *httpError {
-	return &httpError{
-		Status:  status,
-		Message: e.Error(),
+func (s *Server) logger() *slog.Logger {
+	if s.Logger != nil {
+		return s.Logger
 	}
+	return slog.Default()
+}
+
+func (s *Server) policy() Policy {
+	if s.Policy != nil {
+		return s.Policy
+	}
+	return DefaultPolicy{}
+}
+
+func (s *Server) deviceStore() (DeviceCodeStore, bool) {
+	dcs, ok := s.Store.(DeviceCodeStore)
+	return dcs, ok && s.DeviceVerificationURI != ""
+}
+
+// callbackURL is where upstream providers redirect to. It is derived from
+// the issuer rather than the request's Host header, which a proxy rewrites
+// and a client controls.
+func (s *Server) callbackURL() string {
+	return s.OpenIDConfig.Issuer + "/callback"
+}
+
+func generateToken() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("generating random token: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+func generateUserCode() (string, error) {
+	// Consonants only, so no code spells a word (RFC 8628 §6.1).
+	const charset = "BCDFGHJKLMNPQRSTVWXZ"
+	code := make([]byte, 8)
+	for i := range code {
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(charset))))
+		if err != nil {
+			return "", fmt.Errorf("generating user code: %w", err)
+		}
+		code[i] = charset[n.Int64()]
+	}
+	return string(code[:4]) + "-" + string(code[4:]), nil
+}
+
+type handlerFunc func(http.ResponseWriter, *http.Request) error
+
+type ctypeKey struct{}
+
+// contentType is the media type negotiated for the response, or JSON.
+func contentType(req *http.Request) string {
+	if t, ok := req.Context().Value(ctypeKey{}).(string); ok && t != "" {
+		return t
+	}
+	return "application/json"
+}
+
+func writeJSON(resp http.ResponseWriter, req *http.Request, status int, v any) error {
+	resp.Header().Set("Content-Type", contentType(req))
+	resp.WriteHeader(status)
+	return json.NewEncoder(resp).Encode(v)
+}
+
+// writeSensitiveJSON is writeJSON for responses carrying tokens or user
+// data, which no cache may keep (RFC 6749 §5.1, RFC 6750 §5.3).
+func writeSensitiveJSON(resp http.ResponseWriter, req *http.Request, status int, v any) error {
+	resp.Header().Set("Cache-Control", "no-store")
+	resp.Header().Set("Pragma", "no-cache")
+	return writeJSON(resp, req, status, v)
 }
 
 type statusSniffer struct {
@@ -47,131 +196,94 @@ func (s *statusSniffer) WriteHeader(code int) {
 	s.ResponseWriter.WriteHeader(code)
 }
 
-type Server struct {
-	HTTPServer   http.Server
-	OpenIDConfig OpenIDConfiguration
-	Logger       *slog.Logger
-
-	Connectors        []ConnectorConfig
-	Clients           ClientStore
-	Minter            TokenMinter      // use OpenIDMinter or AccessRefreshMinter for multi-token responses
-	Validator         TokenValidator   // validates our own tokens (introspection, revocation, userinfo)
-	ExchangeValidator TokenValidator   // validates foreign tokens for token exchange; nil disables exchange
-	ExchangeGuard     ExchangeGuard    // validates exchange permissions (scope, attenuation); nil = strict subset
-	UserInfo          UserInfoProvider // optional override for the userinfo endpoint
-	Keys              KeyManager
-	Store             Store
+// handleErr turns a handler's error into the response and reports what
+// was logged. Clients get the OAuth error body or a redirect; the cause
+// of a server error stays in the log.
+func (s *Server) handleErr(resp http.ResponseWriter, req *http.Request, err error) {
+	var oerr *Error
+	var rerr *redirectError
+	switch {
+	case err == nil:
+		return
+	case errors.As(err, &rerr):
+		resp.Header().Set("Location", rerr.location())
+		resp.Header().Set("Cache-Control", "no-store")
+		resp.WriteHeader(http.StatusFound)
+	case errors.As(err, &oerr):
+		status := oerr.status()
+		if status == http.StatusUnauthorized {
+			switch {
+			case oerr.Code != InvalidClient:
+				resp.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer error=%q`, oerr.Code))
+			case req.Header.Get("Authorization") != "":
+				// RFC 6749 §5.2: a client that authenticated through the
+				// Authorization header is told which scheme to use.
+				resp.Header().Set("WWW-Authenticate", `Basic realm="oauth"`)
+			}
+		}
+		body := *oerr
+		if status >= 500 {
+			// Never echo a store's or connector's error text to the client.
+			body.Description = ""
+		}
+		_ = writeSensitiveJSON(resp, req, status, &body) // response committed; nothing left to do with a write error
+	default:
+		_ = writeSensitiveJSON(resp, req, http.StatusInternalServerError, &Error{Code: ServerError})
+	}
 }
 
-func (s *Server) callbackURL(req *http.Request) string {
-	scheme := "https"
-	if req.TLS == nil {
-		scheme = "http"
+func (s *Server) logRequest(req *http.Request, status int, duration time.Duration, err error) {
+	level := slog.LevelInfo
+	attrs := []any{
+		"method", req.Method,
+		"endpoint", req.URL.EscapedPath(),
+		"status", status,
+		"duration", duration,
 	}
-	return fmt.Sprintf("%s://%s/callback", scheme, req.Host)
+	if err != nil {
+		attrs = append(attrs, "error", err)
+		if status >= 500 {
+			level = slog.LevelError
+		}
+	}
+	s.logger().Log(req.Context(), level, "request", attrs...)
 }
 
-func generateState() (string, error) {
-	b := make([]byte, 32)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(b), nil
-}
+// wrap turns a handlerFunc into an http.HandlerFunc that logs once and
+// maps errors to responses. offers are the media types the endpoint can
+// produce; empty means the endpoint does not negotiate (redirects).
+func (s *Server) wrap(next handlerFunc, offers ...string) http.HandlerFunc {
+	return func(resp http.ResponseWriter, req *http.Request) {
+		rw := statusSniffer{ResponseWriter: resp, Status: http.StatusOK}
+		start := time.Now()
 
-func generateUserCode() (string, error) {
-	const charset = "BCDFGHJKLMNPQRSTVWXZ"
-	buf := make([]byte, 8)
-	if _, err := rand.Read(buf); err != nil {
-		return "", err
+		var err error
+		if len(offers) > 0 {
+			ctype, _ := htutil.NegotiateContent(req.Header, "Accept", offers...)
+			if ctype == "" {
+				err = &Error{Status: http.StatusNotAcceptable, Code: InvalidRequest, Description: "no acceptable media type"}
+			} else {
+				req = req.WithContext(context.WithValue(req.Context(), ctypeKey{}, ctype))
+				resp.Header().Add("Vary", "Accept")
+			}
+		}
+		if err == nil {
+			err = next(&rw, req)
+		}
+		s.handleErr(&rw, req, err)
+		s.logRequest(req, rw.Status, time.Since(start), err)
 	}
-	code := make([]byte, 8)
-	for i := range code {
-		code[i] = charset[int(buf[i])%len(charset)]
-	}
-	return string(code[:4]) + "-" + string(code[4:]), nil
 }
 
 // Handler returns an http.Handler with all OAuth/OIDC routes registered.
-// Use this to mount Athens on an existing mux or listener.
+// Use it to mount Athens on an existing mux or listener.
 func (s *Server) Handler() http.Handler {
-
-	if s.Logger == nil {
-		s.Logger = slog.Default()
-	}
-
-	negotiate := func(next func(http.ResponseWriter, *http.Request) error) func(http.ResponseWriter, *http.Request) error {
-		return func(resp http.ResponseWriter, req *http.Request) error {
-			ctype, _ := htutil.NegotiateContent(req.Header, "Accept", "application/json")
-			if ctype == "" {
-				return &httpError{Status: http.StatusNotAcceptable}
-			}
-			return next(resp, req)
-		}
-	}
-
-	log := func(next func(http.ResponseWriter, *http.Request) error) func(http.ResponseWriter, *http.Request) error {
-		return func(resp http.ResponseWriter, req *http.Request) error {
-			rw := statusSniffer{ResponseWriter: resp, Status: http.StatusOK}
-
-			start := time.Now()
-			err := next(&rw, req)
-			duration := time.Since(start)
-
-			level := slog.LevelInfo
-			if err != nil {
-				level = slog.LevelError
-			}
-
-			s.Logger.Log(req.Context(), level, "request",
-				"method", req.Method,
-				"endpoint", req.URL.EscapedPath(),
-				"status", rw.Status,
-				"duration", duration.String(),
-			)
-			return err
-		}
-	}
-
-	handleErr := func(resp http.ResponseWriter, err error) {
-		switch e := err.(type) {
-		case nil:
-			return
-		case *oauthError:
-			resp.Header().Set("Content-Type", "application/json")
-			resp.WriteHeader(e.Status)
-			_ = json.NewEncoder(resp).Encode(e)
-		case *httpError:
-			if e.Message != "" {
-				resp.Header().Set("Content-Type", "application/json")
-			}
-			resp.WriteHeader(e.Status)
-			if e.Message != "" {
-				_ = json.NewEncoder(resp).Encode(e)
-			}
-		case *redirectError:
-			resp.Header().Set("Location", e.URI())
-			resp.WriteHeader(http.StatusFound)
-		default:
-			resp.Header().Set("Content-Type", "application/json")
-			resp.WriteHeader(http.StatusInternalServerError)
-			_ = json.NewEncoder(resp).Encode(newHTTPError(http.StatusInternalServerError, err))
-		}
-	}
-
-	api := func(next func(http.ResponseWriter, *http.Request) error) http.HandlerFunc {
-		handler := log(negotiate(next))
-		return func(resp http.ResponseWriter, req *http.Request) {
-			handleErr(resp, handler(resp, req))
-		}
-	}
-
-	page := func(next func(http.ResponseWriter, *http.Request) error) http.HandlerFunc {
-		handler := log(next)
-		return func(resp http.ResponseWriter, req *http.Request) {
-			handleErr(resp, handler(resp, req))
-		}
-	}
+	const (
+		jsonType   = "application/json"
+		jwkSetType = "application/jwk-set+json"
+	)
+	api := func(next handlerFunc) http.HandlerFunc { return s.wrap(next, jsonType) }
+	page := func(next handlerFunc) http.HandlerFunc { return s.wrap(next) }
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /.well-known/openid-configuration", api(s.getConfig))
@@ -180,23 +292,30 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /authorize", page(s.handleAuthorize))
 	mux.HandleFunc("GET /callback", page(s.getCallback))
 	mux.HandleFunc("POST /oauth/token", api(s.postToken))
-	mux.HandleFunc("GET /oauth/jwks", api(s.getJWKS))
+	mux.HandleFunc("GET /oauth/jwks", s.wrap(s.getJWKS, jwkSetType, jsonType))
 	mux.HandleFunc("GET /userinfo", api(s.getUserInfo))
 	mux.HandleFunc("POST /oauth/revoke", api(s.postRevoke))
 	mux.HandleFunc("POST /oauth/introspect", api(s.postIntrospect))
-	mux.HandleFunc("POST /oauth/device", api(s.postDeviceAuthorize))
+	if _, ok := s.deviceStore(); ok {
+		mux.HandleFunc("POST /oauth/device", api(s.postDeviceAuthorize))
+	}
 	if _, ok := s.Clients.(ClientRegistrar); ok {
 		mux.HandleFunc("POST /oauth/register", api(s.postRegister))
 		mux.HandleFunc("GET /oauth/register/{client_id}", api(s.getClient))
 		mux.HandleFunc("PUT /oauth/register/{client_id}", api(s.putClient))
 		mux.HandleFunc("DELETE /oauth/register/{client_id}", api(s.deleteClient))
 	}
-
 	return mux
 }
 
+// Serve runs HTTPServer on l with Handler as its handler. It sets
+// ReadHeaderTimeout to DefaultReadHeaderTimeout when it is zero; the
+// other timeouts are the caller's to choose.
 func (s *Server) Serve(l net.Listener) error {
 	s.HTTPServer.Handler = s.Handler()
+	if s.HTTPServer.ReadHeaderTimeout == 0 {
+		s.HTTPServer.ReadHeaderTimeout = DefaultReadHeaderTimeout
+	}
 	return s.HTTPServer.Serve(l)
 }
 
@@ -212,57 +331,148 @@ func (s *Server) connector(id string) (Connector, bool) {
 	return nil, false
 }
 
-func (s *Server) revokeToken(ctx context.Context, token string) {
-	if revoker, ok := s.Minter.(TokenRevoker); ok {
-		_ = revoker.Revoke(ctx, token)
+func (s *Server) authorize(ctx context.Context, req *GrantRequest) error {
+	err := s.policy().Authorize(ctx, req)
+	if err == nil {
+		return nil
 	}
+	var oerr *Error
+	if errors.As(err, &oerr) {
+		return err
+	}
+	return &Error{Code: UnauthorizedClient, Description: err.Error()}
 }
 
-func (s *Server) validateToken(ctx context.Context, token string) (map[string]any, error) {
-	if s.Validator == nil {
-		return nil, fmt.Errorf("no validator configured")
+// validator is Validator, or the minters that can validate, each once.
+func (s *Server) validator() TokenValidator {
+	if s.Validator != nil {
+		return s.Validator
 	}
+	var chain MultiValidator
+	for _, minter := range []TokenMinter{s.AccessTokens, s.IDTokens, s.RefreshTokens} {
+		v, ok := minter.(TokenValidator)
+		if !ok {
+			continue
+		}
+		// Not a map lookup: a minter may hold maps or slices (RoutingMinter)
+		// and hashing it would panic. Pointer identity is what repeats here.
+		if slices.ContainsFunc(chain, func(seen TokenValidator) bool { return sameValidator(seen, v) }) {
+			continue
+		}
+		chain = append(chain, v)
+	}
+	return chain
+}
 
+func sameValidator(a, b TokenValidator) bool {
+	ra, rb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if ra.Kind() == reflect.Pointer && rb.Kind() == reflect.Pointer {
+		return ra.Pointer() == rb.Pointer()
+	}
+	return ra.Type() == rb.Type() && ra.Type().Comparable() && a == b
+}
+
+// validateAny verifies one of this server's own tokens of any role; the
+// caller decides which roles it accepts from tokenInfo.Use.
+func (s *Server) validateAny(ctx context.Context, token string) (tokenInfo, map[string]any, error) {
 	pubs, err := s.Keys.PublicKeys(ctx)
 	if err != nil {
-		return nil, err
+		return tokenInfo{}, nil, fmt.Errorf("loading public keys: %w", err)
 	}
-
+	keys := make(map[string]crypto.PublicKey, len(pubs))
 	for _, pub := range pubs {
-		claims, err := s.Validator.Validate(ctx, pub.Key, token)
-		if err == nil {
-			return claims, nil
-		}
+		keys[pub.KID] = pub.Key
 	}
-	return nil, fmt.Errorf("token validation failed")
+	claims, err := s.validator().Validate(ctx, keys, token)
+	if err != nil {
+		return tokenInfo{}, nil, err
+	}
+	return extractTokenInfo(claims), claims, nil
 }
 
-func (s *Server) authenticateClient(req *http.Request) (*Client, error) {
-	var clientID, clientSecret string
-
-	if id, secret, ok := req.BasicAuth(); ok {
-		clientID = id
-		clientSecret = secret
-	} else {
-		clientID = req.Form.Get("client_id")
-		clientSecret = req.Form.Get("client_secret")
+// validate verifies one of this server's own tokens and checks that it was
+// minted for the given use: an ID token is not an access token, and an
+// access token is not a refresh token. It does not consult revocation;
+// see checkRevoked.
+func (s *Server) validate(ctx context.Context, use string, token string) (tokenInfo, map[string]any, error) {
+	info, claims, err := s.validateAny(ctx, token)
+	if err != nil {
+		return tokenInfo{}, nil, err
 	}
+	if info.Use != use {
+		return tokenInfo{}, nil, fmt.Errorf("token is a %s token, not a %s token", info.Use, use)
+	}
+	return info, claims, nil
+}
 
+// checkRevoked refuses the token when it is revoked, and also when the
+// store cannot say: a revocation check never fails open.
+func (s *Server) checkRevoked(ctx context.Context, info tokenInfo) error {
+	if info.TokenID == "" {
+		return nil
+	}
+	revoked, err := s.Store.IsRevoked(ctx, info.TokenID)
+	if err != nil {
+		return serverError(fmt.Errorf("checking revocation of %s: %w", info.TokenID, err))
+	}
+	if revoked {
+		return &Error{Code: InvalidGrant, Description: "token has been revoked"}
+	}
+	return nil
+}
+
+// authenticateClient identifies the client of a token, device,
+// revocation or introspection request, honouring the client's registered
+// authentication method.
+func (s *Server) authenticateClient(req *http.Request) (*Client, error) {
+	basicID, basicSecret, viaBasic := req.BasicAuth()
+	if viaBasic {
+		// RFC 6749 §2.3.1: both values are form-url-encoded before Basic.
+		if id, err := url.QueryUnescape(basicID); err == nil {
+			basicID = id
+		}
+		if secret, err := url.QueryUnescape(basicSecret); err == nil {
+			basicSecret = secret
+		}
+	}
+	formID, formSecret := req.Form.Get("client_id"), req.Form.Get("client_secret")
+
+	clientID := formID
+	if viaBasic {
+		clientID = basicID
+	}
 	if clientID == "" {
-		return nil, &oauthError{Status: http.StatusUnauthorized, Code: ErrInvalidClient, Description: "missing client credentials"}
+		return nil, &Error{Code: InvalidClient, Description: "missing client credentials"}
 	}
 
 	client, err := s.Clients.GetClient(req.Context(), clientID)
 	if err != nil {
-		return nil, &oauthError{Status: http.StatusUnauthorized, Code: ErrInvalidClient}
+		return nil, &Error{Code: InvalidClient, Cause: err}
 	}
 
-	if !client.Public {
-		if err := s.Clients.ValidateSecret(req.Context(), client, clientSecret); err != nil {
-			return nil, &oauthError{Status: http.StatusUnauthorized, Code: ErrInvalidClient, Description: "invalid client credentials"}
+	var secret string
+	switch client.TokenEndpointAuth {
+	case "none":
+		return client, nil
+	case "client_secret_basic":
+		if !viaBasic {
+			return nil, &Error{Code: InvalidClient, Description: "client must authenticate with HTTP Basic"}
+		}
+		secret = basicSecret
+	case "client_secret_post":
+		if viaBasic {
+			return nil, &Error{Code: InvalidClient, Description: "client must authenticate in the request body"}
+		}
+		secret = formSecret
+	default:
+		secret = formSecret
+		if viaBasic {
+			secret = basicSecret
 		}
 	}
-
+	if err := s.Clients.ValidateSecret(req.Context(), client, secret); err != nil {
+		return nil, &Error{Code: InvalidClient, Description: "invalid client credentials", Cause: err}
+	}
 	return client, nil
 }
 
@@ -276,8 +486,7 @@ func (s *Server) getConnectors(resp http.ResponseWriter, req *http.Request) erro
 	for i, c := range s.Connectors {
 		out[i] = connectorInfo{ID: c.ID, Name: c.Name, Icon: c.Icon}
 	}
-	resp.Header().Set("Content-Type", "application/json")
-	return json.NewEncoder(resp).Encode(out)
+	return writeJSON(resp, req, http.StatusOK, out)
 }
 
 func (s *Server) getConfig(resp http.ResponseWriter, req *http.Request) error {
@@ -299,37 +508,55 @@ func (s *Server) getConfig(resp http.ResponseWriter, req *http.Request) error {
 	if _, ok := s.Clients.(ClientRegistrar); ok && config.RegistrationEndpoint == "" {
 		config.RegistrationEndpoint = issuer + "/oauth/register"
 	}
-	if _, ok := s.Store.(DeviceCodeStore); ok && config.DeviceAuthorizationEndpoint == "" {
+	_, device := s.deviceStore()
+	if device && config.DeviceAuthorizationEndpoint == "" {
 		config.DeviceAuthorizationEndpoint = issuer + "/oauth/device"
+	}
+	if config.RevocationEndpoint == "" {
+		config.RevocationEndpoint = issuer + "/oauth/revoke"
+	}
+	if config.IntrospectionEndpoint == "" {
+		config.IntrospectionEndpoint = issuer + "/oauth/introspect"
+	}
+	if config.CodeChallengeMethodsSupported == nil {
+		config.CodeChallengeMethodsSupported = []string{"S256", "plain"}
 	}
 
 	if config.GrantTypesSupported == nil {
-		grants := []string{"authorization_code", "client_credentials", "refresh_token"}
-		if _, ok := s.Store.(DeviceCodeStore); ok {
-			grants = append(grants, "urn:ietf:params:oauth:grant-type:device_code")
+		grants := []string{GrantAuthorizationCode, GrantClientCredentials}
+		if s.RefreshTokens != nil {
+			grants = append(grants, GrantRefreshToken)
+		}
+		if device {
+			grants = append(grants, GrantDeviceCode)
 		}
 		if s.ExchangeValidator != nil {
-			grants = append(grants, "urn:ietf:params:oauth:grant-type:token-exchange")
+			grants = append(grants, GrantTokenExchange)
 		}
 		config.GrantTypesSupported = grants
 	}
 
-	if config.IDTokenSigningAlgValuesSupported == nil && s.Keys != nil {
-		if pubs, err := s.Keys.PublicKeys(req.Context()); err == nil {
-			seen := map[string]bool{}
-			for _, pub := range pubs {
-				if pub.Algorithm != "" && !seen[pub.Algorithm] {
-					config.IDTokenSigningAlgValuesSupported = append(config.IDTokenSigningAlgValuesSupported, pub.Algorithm)
-					seen[pub.Algorithm] = true
-				}
+	if config.IDTokenSigningAlgValuesSupported == nil {
+		pubs, err := s.Keys.PublicKeys(req.Context())
+		if err != nil {
+			return serverError(fmt.Errorf("loading public keys: %w", err))
+		}
+		seen := map[string]bool{}
+		for _, pub := range pubs {
+			if pub.Algorithm != "" && !seen[pub.Algorithm] {
+				config.IDTokenSigningAlgValuesSupported = append(config.IDTokenSigningAlgValuesSupported, pub.Algorithm)
+				seen[pub.Algorithm] = true
 			}
 		}
 	}
 	if config.ScopesSupported == nil {
-		config.ScopesSupported = []string{"openid", "profile", "email", "phone", "address", "offline_access"}
+		config.ScopesSupported = []string{"openid", "profile", "email", "phone", "address"}
+		if s.RefreshTokens != nil {
+			config.ScopesSupported = append(config.ScopesSupported, "offline_access")
+		}
 	}
 	if config.TokenEndpointAuthMethodsSupported == nil {
-		config.TokenEndpointAuthMethodsSupported = []string{"client_secret_basic", "client_secret_post"}
+		config.TokenEndpointAuthMethodsSupported = []string{"client_secret_basic", "client_secret_post", "none"}
 	}
 	if config.ResponseTypesSupported == nil {
 		config.ResponseTypesSupported = []string{"code"}
@@ -338,15 +565,15 @@ func (s *Server) getConfig(resp http.ResponseWriter, req *http.Request) error {
 		config.SubjectTypesSupported = []string{"public"}
 	}
 	if config.ResponseModesSupported == nil {
-		config.ResponseModesSupported = []string{"query", "fragment"}
+		config.ResponseModesSupported = []string{string(ResponseQuery), string(ResponseFragment)}
 	}
 
-	return json.NewEncoder(resp).Encode(&config)
+	return writeJSON(resp, req, http.StatusOK, &config)
 }
 
 func (s *Server) handleAuthorize(resp http.ResponseWriter, req *http.Request) error {
 	if err := req.ParseForm(); err != nil {
-		return newHTTPError(http.StatusBadRequest, err)
+		return &Error{Code: InvalidRequest, Description: "malformed request", Cause: err}
 	}
 
 	var (
@@ -354,7 +581,7 @@ func (s *Server) handleAuthorize(resp http.ResponseWriter, req *http.Request) er
 		responseMode        = ResponseMode(req.Form.Get("response_mode"))
 		clientID            = req.Form.Get("client_id")
 		redirectURI         = req.Form.Get("redirect_uri")
-		scope               = req.Form.Get("scope")
+		scope               = splitScope(req.Form.Get("scope"))
 		clientState         = req.Form.Get("state")
 		nonce               = req.Form.Get("nonce")
 		connection          = req.Form.Get("connection")
@@ -362,24 +589,55 @@ func (s *Server) handleAuthorize(resp http.ResponseWriter, req *http.Request) er
 		codeChallengeMethod = req.Form.Get("code_challenge_method")
 	)
 
+	// Errors before the redirect URI is validated are answered directly
+	// (RFC 6749 §4.1.2.1); after it, they are sent to the client.
 	client, err := s.Clients.GetClient(req.Context(), clientID)
 	if err != nil {
-		return newHTTPError(http.StatusBadRequest, fmt.Errorf("unknown client"))
+		return &Error{Code: InvalidRequest, Description: "unknown client", Cause: err}
+	}
+	redirect, err := url.Parse(redirectURI)
+	if err != nil || !slices.Contains(client.RedirectURIs, redirectURI) {
+		return &Error{Code: InvalidRequest, Description: "invalid redirect_uri"}
+	}
+	fail := func(code ErrorCode, desc string, cause error) error {
+		return &redirectError{Code: code, Description: desc, RedirectURI: redirect, Mode: responseMode, ClientState: clientState, Cause: cause}
 	}
 
-	redirect, err := url.Parse(redirectURI)
-	if err != nil || !s.validRedirectURI(client, redirectURI) {
-		return newHTTPError(http.StatusBadRequest, fmt.Errorf("invalid redirect_uri"))
+	switch responseMode {
+	case "", ResponseQuery, ResponseFragment:
+	default:
+		return fail(InvalidRequest, "unsupported response_mode", nil)
+	}
+	if responseType != "code" {
+		return fail(UnsupportedResponseType, "only the code response type is supported", nil)
+	}
+	if codeChallenge != "" {
+		switch codeChallengeMethod {
+		case "":
+			codeChallengeMethod = "plain" // RFC 7636 §4.3 default
+		case "plain", "S256":
+		default:
+			return fail(InvalidRequest, "unsupported code_challenge_method", nil)
+		}
+	} else {
+		codeChallengeMethod = ""
+	}
+	if err := s.authorize(req.Context(), &GrantRequest{Client: client, ResponseType: responseType, Scope: scope, CodeChallengeMethod: codeChallengeMethod}); err != nil {
+		var oerr *Error
+		if errors.As(err, &oerr) {
+			return fail(oerr.Code, oerr.Description, oerr.Cause)
+		}
+		return fail(ServerError, "", err)
 	}
 
 	conn, ok := s.connector(connection)
 	if !ok {
-		return newRedirectError(redirect, responseMode, ErrInvalidRequest, "unknown connection", "")
+		return fail(InvalidRequest, "unknown connection", nil)
 	}
 
-	state, err := generateState()
+	state, err := generateToken()
 	if err != nil {
-		return newRedirectError(redirect, responseMode, ErrServerError, "", "")
+		return fail(ServerError, "", err)
 	}
 
 	pending := &PendingAuth{
@@ -389,69 +647,88 @@ func (s *Server) handleAuthorize(resp http.ResponseWriter, req *http.Request) er
 		RedirectURI:         redirectURI,
 		ResponseType:        responseType,
 		ResponseMode:        responseMode,
-		Scope:               strings.Split(scope, " "),
+		Scope:               scope,
 		ClientState:         clientState,
 		Nonce:               nonce,
 		PKCEChallenge:       codeChallenge,
 		PKCEChallengeMethod: codeChallengeMethod,
-		ExpiresAt:           time.Now().Add(10 * time.Minute),
+		ExpiresAt:           time.Now().Add(pendingAuthLifetime),
 	}
-
 	if err := s.Store.SavePendingAuth(req.Context(), pending); err != nil {
-		return newRedirectError(redirect, responseMode, ErrServerError, "", "")
+		return fail(ServerError, "", fmt.Errorf("saving pending auth: %w", err))
 	}
 
-	authURL, err := conn.AuthURL(s.callbackURL(req), state)
+	authURL, err := conn.AuthURL(s.callbackURL(), state)
 	if err != nil {
-		return newRedirectError(redirect, responseMode, ErrServerError, "", "")
+		return fail(ServerError, "", fmt.Errorf("connector %q: %w", connection, err))
 	}
 
 	resp.Header().Set("Location", authURL)
+	resp.Header().Set("Cache-Control", "no-store")
 	resp.WriteHeader(http.StatusFound)
 	return nil
+}
+
+// upstreamErrorCodes are the codes an upstream provider may legitimately
+// hand back and that we relay as-is; anything else becomes access_denied.
+var upstreamErrorCodes = map[ErrorCode]bool{
+	InvalidRequest: true, UnauthorizedClient: true, AccessDenied: true,
+	UnsupportedResponseType: true, InvalidScope: true, ServerError: true,
 }
 
 func (s *Server) getCallback(resp http.ResponseWriter, req *http.Request) error {
 	state := req.URL.Query().Get("state")
 	if state == "" {
-		return newHTTPError(http.StatusBadRequest, fmt.Errorf("missing state"))
+		return &Error{Code: InvalidRequest, Description: "missing state"}
 	}
 
 	pending, err := s.Store.GetPendingAuth(req.Context(), state)
-	if err != nil {
-		return newHTTPError(http.StatusBadRequest, fmt.Errorf("invalid or expired state"))
+	if err != nil || time.Now().After(pending.ExpiresAt) {
+		return &Error{Code: InvalidRequest, Description: "invalid or expired state", Cause: err}
 	}
 
-	redirect, _ := url.Parse(pending.RedirectURI)
+	redirect, err := url.Parse(pending.RedirectURI)
+	if err != nil {
+		// Validated against the registration at /authorize; a parse failure
+		// here means the store altered it.
+		return serverError(fmt.Errorf("stored redirect URI %q: %w", pending.RedirectURI, err))
+	}
+	fail := func(code ErrorCode, desc string, cause error) error {
+		return &redirectError{Code: code, Description: desc, RedirectURI: redirect, Mode: pending.ResponseMode, ClientState: pending.ClientState, Cause: cause}
+	}
 
-	if errType := req.URL.Query().Get("error"); errType != "" {
+	if errCode := ErrorCode(req.URL.Query().Get("error")); errCode != "" {
 		desc := req.URL.Query().Get("error_description")
-		return newRedirectError(redirect, pending.ResponseMode, ErrorType(errType), desc, "")
+		if !upstreamErrorCodes[errCode] {
+			desc = string(errCode) + ": " + desc
+			errCode = AccessDenied
+		}
+		return fail(errCode, desc, nil)
 	}
 
 	code := req.URL.Query().Get("code")
 	if code == "" {
-		return newRedirectError(redirect, pending.ResponseMode, ErrServerError, "missing code from provider", "")
+		return fail(ServerError, "missing code from provider", nil)
 	}
 
 	conn, ok := s.connector(pending.Connection)
 	if !ok {
-		return newRedirectError(redirect, pending.ResponseMode, ErrServerError, "", "")
+		return fail(ServerError, "", fmt.Errorf("connector %q no longer configured", pending.Connection))
 	}
 
-	upstreamSubject, upstreamClaims, err := conn.Exchange(req.Context(), s.callbackURL(req), code)
+	upstreamSubject, upstreamClaims, err := conn.Exchange(req.Context(), s.callbackURL(), code)
 	if err != nil {
-		return newRedirectError(redirect, pending.ResponseMode, ErrAccessDenied, err.Error(), "")
+		return fail(AccessDenied, "upstream authentication failed", err)
 	}
 
 	user, err := s.Store.GetOrCreateUser(req.Context(), pending.Connection, upstreamSubject, upstreamClaims)
 	if err != nil {
-		return newRedirectError(redirect, pending.ResponseMode, ErrServerError, "", "")
+		return fail(ServerError, "", fmt.Errorf("resolving user: %w", err))
 	}
 
-	authCode, err := generateState()
+	authCode, err := generateToken()
 	if err != nil {
-		return newRedirectError(redirect, pending.ResponseMode, ErrServerError, "", "")
+		return fail(ServerError, "", err)
 	}
 
 	if err := s.Store.SaveCode(req.Context(), &AuthCode{
@@ -463,9 +740,9 @@ func (s *Server) getCallback(resp http.ResponseWriter, req *http.Request) error 
 		Nonce:               pending.Nonce,
 		PKCEChallenge:       pending.PKCEChallenge,
 		PKCEChallengeMethod: pending.PKCEChallengeMethod,
-		ExpiresAt:           time.Now().Add(5 * time.Minute),
+		ExpiresAt:           time.Now().Add(authCodeLifetime),
 	}); err != nil {
-		return newRedirectError(redirect, pending.ResponseMode, ErrServerError, "", "")
+		return fail(ServerError, "", fmt.Errorf("saving code: %w", err))
 	}
 
 	values := url.Values{}
@@ -473,137 +750,180 @@ func (s *Server) getCallback(resp http.ResponseWriter, req *http.Request) error 
 	if pending.ClientState != "" {
 		values.Set("state", pending.ClientState)
 	}
-
-	redirect.RawQuery = values.Encode()
-	resp.Header().Set("Location", redirect.String())
+	resp.Header().Set("Location", redirectLocation(redirect, pending.ResponseMode, values))
+	resp.Header().Set("Cache-Control", "no-store")
 	resp.WriteHeader(http.StatusFound)
 	return nil
 }
 
-func (s *Server) validRedirectURI(client *Client, uri string) bool {
-	for _, allowed := range client.RedirectURIs {
-		if allowed == uri {
-			return true
-		}
-	}
-	return false
-}
-
 func (s *Server) getUserInfo(resp http.ResponseWriter, req *http.Request) error {
-	token := extractBearerToken(req)
+	token := bearerToken(req)
 	if token == "" {
-		return &oauthError{Status: http.StatusUnauthorized, Code: ErrInvalidRequest, Description: "missing bearer token"}
+		return &Error{Status: http.StatusUnauthorized, Code: InvalidRequest, Description: "missing bearer token"}
 	}
 
-	rawClaims, err := s.validateToken(req.Context(), token)
+	info, _, err := s.validate(req.Context(), TokenUseAccess, token)
 	if err != nil {
-		return &oauthError{Status: http.StatusUnauthorized, Code: ErrInvalidGrant, Description: "invalid token"}
+		return &Error{Code: InvalidToken, Description: "invalid token", Cause: err}
 	}
-
-	tok := extractTokenInfo(rawClaims)
-
-	if tok.TokenID != "" {
-		if revoked, _ := s.Store.IsRevoked(req.Context(), tok.TokenID); revoked {
-			return &oauthError{Status: http.StatusUnauthorized, Code: ErrInvalidGrant, Description: "token has been revoked"}
+	if err := s.checkRevoked(req.Context(), info); err != nil {
+		var oerr *Error
+		if errors.As(err, &oerr) && oerr.Code == InvalidGrant {
+			return &Error{Code: InvalidToken, Description: oerr.Description}
 		}
+		return err
+	}
+	if info.Subject == info.ClientID {
+		// A client credentials token names no user; its subject is the
+		// client (RFC 9068 §2.2), and that is all there is to say.
+		return writeSensitiveJSON(resp, req, http.StatusOK, map[string]any{"sub": info.Subject})
 	}
 
 	if s.UserInfo != nil {
-		info, err := s.UserInfo.UserInfo(req.Context(), tok.Subject, tok.Scope)
+		claims, err := s.UserInfo.UserInfo(req.Context(), info.Subject, info.Scope)
 		if err != nil {
-			return &oauthError{Status: http.StatusInternalServerError, Code: ErrServerError}
+			return serverError(fmt.Errorf("userinfo for %s: %w", info.Subject, err))
 		}
-		resp.Header().Set("Content-Type", "application/json")
-		return json.NewEncoder(resp).Encode(info)
+		return writeSensitiveJSON(resp, req, http.StatusOK, claims)
 	}
 
-	user, err := s.Store.GetUser(req.Context(), tok.Subject)
+	user, err := s.Store.GetUser(req.Context(), info.Subject)
 	if err != nil {
-		return &oauthError{Status: http.StatusInternalServerError, Code: ErrServerError}
+		return serverError(fmt.Errorf("loading user %s: %w", info.Subject, err))
 	}
-
-	info := filterClaims(user.Claims, tok.Scope)
-	info["sub"] = user.Subject
-
-	resp.Header().Set("Content-Type", "application/json")
-	return json.NewEncoder(resp).Encode(info)
+	claims := filterClaims(user.Claims, info.Scope)
+	claims["sub"] = user.Subject
+	return writeSensitiveJSON(resp, req, http.StatusOK, claims)
 }
 
+// postRevoke implements RFC 7009. A token that is unknown or already
+// invalid yields 200 like a successful revocation; a token that belongs
+// to another client is refused.
 func (s *Server) postRevoke(resp http.ResponseWriter, req *http.Request) error {
 	if err := req.ParseForm(); err != nil {
-		resp.WriteHeader(http.StatusOK)
-		return nil
+		return &Error{Code: InvalidRequest, Description: "malformed request body", Cause: err}
 	}
-
-	if _, err := s.authenticateClient(req); err != nil {
+	client, err := s.authenticateClient(req)
+	if err != nil {
 		return err
 	}
 
 	token := req.Form.Get("token")
 	if token == "" {
+		return &Error{Code: InvalidRequest, Description: "token required"}
+	}
+
+	info, _, err := s.validateAny(req.Context(), token)
+	if err != nil || (info.Use != TokenUseAccess && info.Use != TokenUseRefresh) {
 		resp.WriteHeader(http.StatusOK)
 		return nil
 	}
-
-	if rawClaims, err := s.validateToken(req.Context(), token); err == nil {
-		if tokenID, _ := rawClaims["jti"].(string); tokenID != "" {
-			_ = s.Store.RevokeToken(req.Context(), tokenID)
-		}
+	// RFC 7009 §2.1: a token issued to another client is refused.
+	if info.ClientID != client.ID {
+		return &Error{Code: UnauthorizedClient, Description: "token was not issued to this client"}
 	}
 
+	if info.TokenID != "" {
+		if err := s.Store.RevokeToken(req.Context(), info.TokenID); err != nil {
+			return serverError(fmt.Errorf("revoking %s: %w", info.TokenID, err))
+		}
+	}
+	if err := s.revokeAtSource(req.Context(), info.Use, token); err != nil {
+		return serverError(err)
+	}
 	resp.WriteHeader(http.StatusOK)
 	return nil
 }
 
+// revokeAtSource asks the validator, or failing that the minter of the
+// token's role, to invalidate the token itself, for formats that can
+// (opaque tokens).
+func (s *Server) revokeAtSource(ctx context.Context, use string, token string) error {
+	revoker, ok := s.validator().(TokenRevoker)
+	if !ok {
+		var minter TokenMinter
+		switch use {
+		case TokenUseAccess:
+			minter = s.AccessTokens
+		case TokenUseID:
+			minter = s.IDTokens
+		case TokenUseRefresh:
+			minter = s.RefreshTokens
+		}
+		if revoker, ok = minter.(TokenRevoker); !ok {
+			return nil
+		}
+	}
+	err := revoker.Revoke(ctx, token)
+	if err != nil && !IsUnknownToken(err) {
+		return fmt.Errorf("revoking %s token at source: %w", use, err)
+	}
+	// Unknown at the source means there is nothing left to invalidate:
+	// the format has no source state, or the record is already gone.
+	return nil
+}
+
 type introspectionResponse struct {
-	Active   bool   `json:"active"`
-	Scope    string `json:"scope,omitempty"`
-	ClientID string `json:"client_id,omitempty"`
-	Subject  string `json:"sub,omitempty"`
+	Active    bool   `json:"active"`
+	Scope     string `json:"scope,omitempty"`
+	ClientID  string `json:"client_id,omitempty"`
+	Audience  string `json:"aud,omitempty"`
+	Subject   string `json:"sub,omitempty"`
 	TokenType string `json:"token_type,omitempty"`
+	Issuer    string `json:"iss,omitempty"`
+	ExpiresAt any    `json:"exp,omitempty"`
+	IssuedAt  any    `json:"iat,omitempty"`
+	TokenID   string `json:"jti,omitempty"`
 }
 
 func (s *Server) postIntrospect(resp http.ResponseWriter, req *http.Request) error {
 	if err := req.ParseForm(); err != nil {
-		return &oauthError{Status: http.StatusBadRequest, Code: ErrInvalidRequest}
+		return &Error{Code: InvalidRequest, Description: "malformed request body", Cause: err}
 	}
-
 	if _, err := s.authenticateClient(req); err != nil {
 		return err
 	}
 
 	inactive := introspectionResponse{Active: false}
-
 	token := req.Form.Get("token")
 	if token == "" {
-		resp.Header().Set("Content-Type", "application/json")
-		return json.NewEncoder(resp).Encode(&inactive)
+		return writeSensitiveJSON(resp, req, http.StatusOK, &inactive)
 	}
 
-	rawClaims, err := s.validateToken(req.Context(), token)
-	if err != nil {
-		resp.Header().Set("Content-Type", "application/json")
-		return json.NewEncoder(resp).Encode(&inactive)
+	info, claims, err := s.validateAny(req.Context(), token)
+	if err != nil || (info.Use != TokenUseAccess && info.Use != TokenUseRefresh) {
+		return writeSensitiveJSON(resp, req, http.StatusOK, &inactive)
 	}
-
-	tok := extractTokenInfo(rawClaims)
-
-	if tok.TokenID != "" {
-		if revoked, _ := s.Store.IsRevoked(req.Context(), tok.TokenID); revoked {
-			resp.Header().Set("Content-Type", "application/json")
-			return json.NewEncoder(resp).Encode(&inactive)
+	if err := s.checkRevoked(req.Context(), info); err != nil {
+		var oerr *Error
+		if errors.As(err, &oerr) && oerr.Code == InvalidGrant {
+			return writeSensitiveJSON(resp, req, http.StatusOK, &inactive)
 		}
+		return err
 	}
 
-	resp.Header().Set("Content-Type", "application/json")
-	return json.NewEncoder(resp).Encode(&introspectionResponse{
+	iss, _ := claims["iss"].(string)
+	return writeSensitiveJSON(resp, req, http.StatusOK, &introspectionResponse{
 		Active:    true,
-		Scope:     strings.Join(tok.Scope, " "),
-		Subject:   tok.Subject,
-		ClientID:  tok.Audience,
+		Scope:     strings.Join(info.Scope, " "),
+		Subject:   info.Subject,
+		ClientID:  info.ClientID,
+		Audience:  info.Audience,
 		TokenType: "Bearer",
+		Issuer:    iss,
+		ExpiresAt: claims["exp"],
+		IssuedAt:  claims["iat"],
+		TokenID:   info.TokenID,
 	})
 }
+
+// Device flow timings (RFC 8628 §3.2): the code lives long enough for a
+// person to type it on another device; the interval keeps a fleet of
+// devices from hammering the token endpoint.
+const (
+	deviceCodeLifetime = 10 * time.Minute
+	devicePollInterval = 5 * time.Second
+)
 
 type deviceAuthResponse struct {
 	DeviceCode      string `json:"device_code"`
@@ -614,61 +934,56 @@ type deviceAuthResponse struct {
 }
 
 func (s *Server) postDeviceAuthorize(resp http.ResponseWriter, req *http.Request) error {
-	dcs, ok := s.Store.(DeviceCodeStore)
+	dcs, ok := s.deviceStore()
 	if !ok {
-		return &oauthError{Status: http.StatusBadRequest, Code: ErrUnsupportedGrantType}
+		return &Error{Code: UnsupportedGrantType}
 	}
-
 	if err := req.ParseForm(); err != nil {
-		return &oauthError{Status: http.StatusBadRequest, Code: ErrInvalidRequest}
+		return &Error{Code: InvalidRequest, Description: "malformed request body", Cause: err}
 	}
-
-	clientID := req.Form.Get("client_id")
-	if _, err := s.Clients.GetClient(req.Context(), clientID); err != nil {
-		return &oauthError{Status: http.StatusUnauthorized, Code: ErrInvalidClient}
-	}
-
-	deviceCode, err := generateState()
+	client, err := s.authenticateClient(req)
 	if err != nil {
-		return &oauthError{Status: http.StatusInternalServerError, Code: ErrServerError}
+		return err
+	}
+	scope := splitScope(req.Form.Get("scope"))
+	if err := s.authorize(req.Context(), &GrantRequest{Client: client, GrantType: GrantDeviceCode, Scope: scope}); err != nil {
+		return err
 	}
 
+	deviceCode, err := generateToken()
+	if err != nil {
+		return serverError(err)
+	}
 	userCode, err := generateUserCode()
 	if err != nil {
-		return &oauthError{Status: http.StatusInternalServerError, Code: ErrServerError}
+		return serverError(err)
 	}
-
-	scope := strings.Split(req.Form.Get("scope"), " ")
-	expiresIn := 600
 
 	auth := &DeviceAuth{
 		DeviceCode: deviceCode,
 		UserCode:   userCode,
-		ClientID:   clientID,
+		ClientID:   client.ID,
 		Scope:      scope,
-		ExpiresAt:  time.Now().Add(time.Duration(expiresIn) * time.Second),
-		Interval:   5,
+		ExpiresAt:  time.Now().Add(deviceCodeLifetime),
+		Interval:   int(devicePollInterval.Seconds()),
 	}
-
 	if err := dcs.SaveDeviceAuth(req.Context(), auth); err != nil {
-		return &oauthError{Status: http.StatusInternalServerError, Code: ErrServerError}
+		return serverError(fmt.Errorf("saving device auth: %w", err))
 	}
 
-	resp.Header().Set("Content-Type", "application/json")
-	resp.Header().Set("Cache-Control", "no-store")
-	return json.NewEncoder(resp).Encode(&deviceAuthResponse{
+	return writeSensitiveJSON(resp, req, http.StatusOK, &deviceAuthResponse{
 		DeviceCode:      deviceCode,
 		UserCode:        userCode,
-		VerificationURI: s.OpenIDConfig.DeviceAuthorizationEndpoint,
-		ExpiresIn:       expiresIn,
-		Interval:        5,
+		VerificationURI: s.DeviceVerificationURI,
+		ExpiresIn:       int(deviceCodeLifetime.Seconds()),
+		Interval:        auth.Interval,
 	})
 }
 
 type registrationResponse struct {
 	ClientID                string   `json:"client_id"`
 	ClientSecret            string   `json:"client_secret,omitempty"`
-	ClientIDIssuedAt        int64    `json:"client_id_issued_at"`
+	ClientIDIssuedAt        int64    `json:"client_id_issued_at,omitempty"`
 	ClientSecretExpiresAt   int64    `json:"client_secret_expires_at"`
 	RegistrationAccessToken string   `json:"registration_access_token,omitempty"`
 	RegistrationClientURI   string   `json:"registration_client_uri,omitempty"`
@@ -680,64 +995,77 @@ type registrationResponse struct {
 	ClientName              string   `json:"client_name,omitempty"`
 }
 
-func (s *Server) clientRegistrationURI(clientID string) string {
-	return s.OpenIDConfig.Issuer + "/oauth/register/" + clientID
-}
+// registrationBodyLimit bounds a registration document; real ones are a
+// few hundred bytes of URIs and names.
+const registrationBodyLimit = 64 << 10
 
-func (s *Server) postRegister(resp http.ResponseWriter, req *http.Request) error {
-	registrar, ok := s.Clients.(ClientRegistrar)
-	if !ok {
-		return &oauthError{Status: http.StatusBadRequest, Code: ErrInvalidRequest, Description: "dynamic registration not supported"}
-	}
-
-	var meta ClientMetadata
-	if err := json.NewDecoder(req.Body).Decode(&meta); err != nil {
-		return &oauthError{Status: http.StatusBadRequest, Code: ErrInvalidRequest, Description: "malformed request body"}
-	}
-
-	if len(meta.RedirectURIs) == 0 {
-		return &oauthError{Status: http.StatusBadRequest, Code: ErrInvalidRequest, Description: "redirect_uris required"}
-	}
-
-	client, err := registrar.RegisterClient(req.Context(), &meta)
-	if err != nil {
-		return &oauthError{Status: http.StatusInternalServerError, Code: ErrServerError}
-	}
-
-	resp.Header().Set("Content-Type", "application/json")
-	resp.WriteHeader(http.StatusCreated)
-	return json.NewEncoder(resp).Encode(&registrationResponse{
+func (s *Server) clientRegistration(client *Client, issuedAt int64) *registrationResponse {
+	return &registrationResponse{
 		ClientID:                client.ID,
 		ClientSecret:            client.Secret,
-		ClientIDIssuedAt:        time.Now().Unix(),
-		ClientSecretExpiresAt:   0,
+		ClientIDIssuedAt:        issuedAt,
 		RegistrationAccessToken: client.RegistrationToken,
-		RegistrationClientURI:   s.clientRegistrationURI(client.ID),
+		RegistrationClientURI:   s.OpenIDConfig.Issuer + "/oauth/register/" + client.ID,
 		RedirectURIs:            client.RedirectURIs,
 		TokenEndpointAuthMethod: client.TokenEndpointAuth,
 		GrantTypes:              client.GrantTypes,
 		ResponseTypes:           client.ResponseTypes,
 		Scope:                   strings.Join(client.Scope, " "),
-		ClientName:              meta.ClientName,
-	})
+	}
+}
+
+func decodeMetadata(resp http.ResponseWriter, req *http.Request) (*ClientMetadata, error) {
+	var meta ClientMetadata
+	body := http.MaxBytesReader(resp, req.Body, registrationBodyLimit)
+	if err := json.NewDecoder(body).Decode(&meta); err != nil {
+		return nil, &Error{Code: InvalidRequest, Description: "malformed request body", Cause: err}
+	}
+	if len(meta.RedirectURIs) == 0 {
+		return nil, &Error{Code: InvalidRedirectURI, Description: "redirect_uris required"}
+	}
+	// RFC 6749 §3.1.2: absolute, no fragment. Custom schemes stay allowed
+	// for native apps (RFC 8252).
+	for _, raw := range meta.RedirectURIs {
+		u, err := url.Parse(raw)
+		if err != nil || !u.IsAbs() || u.Fragment != "" || u.RawFragment != "" {
+			return nil, &Error{Code: InvalidRedirectURI, Description: fmt.Sprintf("redirect URI %q must be absolute and carry no fragment", raw)}
+		}
+	}
+	return &meta, nil
+}
+
+func (s *Server) postRegister(resp http.ResponseWriter, req *http.Request) error {
+	registrar := s.Clients.(ClientRegistrar) // routed only when it is one
+
+	meta, err := decodeMetadata(resp, req)
+	if err != nil {
+		return err
+	}
+	client, err := registrar.RegisterClient(req.Context(), bearerToken(req), meta)
+	if err != nil {
+		var oerr *Error
+		if errors.As(err, &oerr) {
+			return err
+		}
+		return serverError(fmt.Errorf("registering client: %w", err))
+	}
+	reg := s.clientRegistration(client, time.Now().Unix())
+	reg.ClientName = meta.ClientName
+	return writeSensitiveJSON(resp, req, http.StatusCreated, reg)
 }
 
 func (s *Server) authenticateRegistrationToken(req *http.Request) (*Client, error) {
-	token := extractBearerToken(req)
+	token := bearerToken(req)
 	if token == "" {
-		return nil, &oauthError{Status: http.StatusUnauthorized, Code: ErrInvalidClient, Description: "missing registration access token"}
+		return nil, &Error{Code: InvalidClient, Description: "missing registration access token"}
 	}
-
-	clientID := req.PathValue("client_id")
-	client, err := s.Clients.GetClient(req.Context(), clientID)
+	client, err := s.Clients.GetClient(req.Context(), req.PathValue("client_id"))
 	if err != nil {
-		return nil, &oauthError{Status: http.StatusUnauthorized, Code: ErrInvalidClient}
+		return nil, &Error{Code: InvalidClient, Cause: err}
 	}
-
-	if client.RegistrationToken == "" || client.RegistrationToken != token {
-		return nil, &oauthError{Status: http.StatusUnauthorized, Code: ErrInvalidClient, Description: "invalid registration access token"}
+	if client.RegistrationToken == "" || subtle.ConstantTimeCompare([]byte(client.RegistrationToken), []byte(token)) != 1 {
+		return nil, &Error{Code: InvalidClient, Description: "invalid registration access token"}
 	}
-
 	return client, nil
 }
 
@@ -746,83 +1074,53 @@ func (s *Server) getClient(resp http.ResponseWriter, req *http.Request) error {
 	if err != nil {
 		return err
 	}
-
-	resp.Header().Set("Content-Type", "application/json")
-	return json.NewEncoder(resp).Encode(&registrationResponse{
-		ClientID:                client.ID,
-		ClientSecret:            client.Secret,
-		ClientIDIssuedAt:        0,
-		ClientSecretExpiresAt:   0,
-		RegistrationAccessToken: client.RegistrationToken,
-		RegistrationClientURI:   s.clientRegistrationURI(client.ID),
-		RedirectURIs:            client.RedirectURIs,
-		TokenEndpointAuthMethod: client.TokenEndpointAuth,
-		GrantTypes:              client.GrantTypes,
-		ResponseTypes:           client.ResponseTypes,
-		Scope:                   strings.Join(client.Scope, " "),
-	})
+	return writeSensitiveJSON(resp, req, http.StatusOK, s.clientRegistration(client, 0))
 }
 
 func (s *Server) putClient(resp http.ResponseWriter, req *http.Request) error {
-	registrar, ok := s.Clients.(ClientRegistrar)
-	if !ok {
-		return &oauthError{Status: http.StatusBadRequest, Code: ErrInvalidRequest, Description: "dynamic registration not supported"}
-	}
-
+	registrar := s.Clients.(ClientRegistrar)
 	client, err := s.authenticateRegistrationToken(req)
 	if err != nil {
 		return err
 	}
-
-	var meta ClientMetadata
-	if err := json.NewDecoder(req.Body).Decode(&meta); err != nil {
-		return &oauthError{Status: http.StatusBadRequest, Code: ErrInvalidRequest, Description: "malformed request body"}
-	}
-
-	updated, err := registrar.UpdateClient(req.Context(), client.ID, &meta)
+	meta, err := decodeMetadata(resp, req)
 	if err != nil {
-		return &oauthError{Status: http.StatusInternalServerError, Code: ErrServerError}
+		return err
 	}
-
-	resp.Header().Set("Content-Type", "application/json")
-	return json.NewEncoder(resp).Encode(&registrationResponse{
-		ClientID:                updated.ID,
-		ClientSecret:            updated.Secret,
-		ClientIDIssuedAt:        0,
-		ClientSecretExpiresAt:   0,
-		RegistrationAccessToken: updated.RegistrationToken,
-		RegistrationClientURI:   s.clientRegistrationURI(updated.ID),
-		RedirectURIs:            updated.RedirectURIs,
-		TokenEndpointAuthMethod: updated.TokenEndpointAuth,
-		GrantTypes:              updated.GrantTypes,
-		ResponseTypes:           updated.ResponseTypes,
-		Scope:                   strings.Join(updated.Scope, " "),
-	})
+	if meta.ClientID != "" && meta.ClientID != client.ID {
+		// RFC 7592 §2.2: the body may name the client, and must agree.
+		return &Error{Code: InvalidRequest, Description: "client_id in body does not match the registration"}
+	}
+	updated, err := registrar.UpdateClient(req.Context(), client.ID, meta)
+	if err != nil {
+		var oerr *Error
+		if errors.As(err, &oerr) {
+			return err
+		}
+		return serverError(fmt.Errorf("updating client %s: %w", client.ID, err))
+	}
+	return writeSensitiveJSON(resp, req, http.StatusOK, s.clientRegistration(updated, 0))
 }
 
 func (s *Server) deleteClient(resp http.ResponseWriter, req *http.Request) error {
-	registrar, ok := s.Clients.(ClientRegistrar)
-	if !ok {
-		return &oauthError{Status: http.StatusBadRequest, Code: ErrInvalidRequest, Description: "dynamic registration not supported"}
-	}
-
+	registrar := s.Clients.(ClientRegistrar)
 	client, err := s.authenticateRegistrationToken(req)
 	if err != nil {
 		return err
 	}
-
 	if err := registrar.DeleteClient(req.Context(), client.ID); err != nil {
-		return &oauthError{Status: http.StatusInternalServerError, Code: ErrServerError}
+		return serverError(fmt.Errorf("deleting client %s: %w", client.ID, err))
 	}
-
 	resp.WriteHeader(http.StatusNoContent)
 	return nil
 }
 
-func extractBearerToken(req *http.Request) string {
-	auth := req.Header.Get("Authorization")
-	if !strings.HasPrefix(auth, "Bearer ") {
+// bearerToken returns the token of an Authorization: Bearer header, or
+// "". The scheme is case-insensitive (RFC 9110 §11.1).
+func bearerToken(req *http.Request) string {
+	scheme, token, ok := strings.Cut(req.Header.Get("Authorization"), " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") {
 		return ""
 	}
-	return strings.TrimPrefix(auth, "Bearer ")
+	return strings.TrimSpace(token)
 }
