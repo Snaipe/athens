@@ -3,23 +3,41 @@
 // Use of this source code is governed by the MIT license that can be
 // found in the LICENSE file.
 
+// Command sso runs three servers in one process: an Athens SSO, a second
+// Athens instance that trusts it through federation and offers token
+// exchange, and a small test client with login buttons. It needs no
+// configuration.
 package main
 
 import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"encoding/json"
 	"log"
 	"net"
+	"net/http"
 	"os"
 
 	"snai.pe/athens"
 	"snai.pe/athens/ext/connector/github"
 	"snai.pe/athens/ext/connector/oidc"
+	"snai.pe/athens/federation"
 	jwtminter "snai.pe/athens/jwt"
 	"snai.pe/athens/opaque"
+)
+
+// The three servers, each named once.
+const (
+	ssoAddr     = ":8080"
+	ssoURL      = "http://localhost:8080"
+	clientAddr  = ":8081"
+	clientURL   = "http://localhost:8081"
+	serviceAddr = ":8082"
+	serviceURL  = "http://localhost:8082"
 )
 
 func main() {
@@ -46,9 +64,10 @@ func main() {
 			ClientSecret: googleClientSecret,
 		})
 		if err != nil {
-			log.Fatal(err)
+			log.Printf("google connector disabled: %v", err)
+		} else {
+			connectors = append(connectors, athens.ConnectorConfig{ID: "google", Name: "Google", Connector: c})
 		}
-		connectors = append(connectors, athens.ConnectorConfig{ID: "google", Name: "Google", Connector: c})
 	}
 
 	if id := os.Getenv("MICROSOFT_CLIENT_ID"); id != "" {
@@ -86,25 +105,25 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// The federation key only signs entity statements. Tokens are signed
+	// with the protocol key above, and the entity configuration publishes
+	// that one in its openid_provider metadata.
+	_, fedKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	issuer := os.Getenv("ISSUER")
 	if issuer == "" {
-		issuer = "http://localhost:8080"
+		issuer = ssoURL
 	}
-
 	addr := os.Getenv("LISTEN_ADDR")
 	if addr == "" {
-		addr = ":8080"
+		addr = ssoAddr
 	}
 
 	store := NewMemoryStore()
-
 	jwt := jwtminter.New(jwtminter.Config{Issuer: issuer})
-	minter := athens.OpenIDMinter{
-		Access:  jwt,
-		ID:      jwt,
-		Refresh: opaque.New(opaque.Config{Store: store}),
-	}
 
 	srv := &athens.Server{
 		Connectors: connectors,
@@ -113,16 +132,18 @@ func main() {
 				"example": {
 					ID:           "example",
 					Secret:       "example-secret",
-					RedirectURIs: []string{"http://localhost:8081/callback"},
-					GrantTypes:   []string{"authorization_code", "refresh_token"},
-					Scope:        []string{"openid", "profile", "email"},
+					RedirectURIs: []string{clientURL + "/callback"},
+					GrantTypes:   []string{athens.GrantAuthorizationCode, athens.GrantRefreshToken, athens.GrantDeviceCode},
+					Scope:        []string{"openid", "profile", "email", "offline_access"},
 				},
 			},
 		},
-		Minter:    minter,
-		Validator: minter,
-		Keys:          &SingleKey{key: key, kid: "default"},
-		Store:    store,
+		AccessTokens:          jwt,
+		IDTokens:              jwt,
+		RefreshTokens:         opaque.New(opaque.Config{Store: store}),
+		Keys:                  &SingleKey{key: key, kid: "default"},
+		Store:                 store,
+		DeviceVerificationURI: clientURL + "/verify",
 		OpenIDConfig: athens.OpenIDConfiguration{
 			Issuer:                            issuer,
 			AuthorizationEndpoint:             issuer + "/authorize",
@@ -132,7 +153,7 @@ func main() {
 			ResponseTypesSupported:            []string{"code"},
 			SubjectTypesSupported:             []string{"public"},
 			IDTokenSigningAlgValuesSupported:  []string{"ES256"},
-			ScopesSupported:                   []string{"openid", "profile", "email"},
+			ScopesSupported:                   []string{"openid", "profile", "email", "offline_access"},
 			TokenEndpointAuthMethodsSupported: []string{"client_secret_post", "client_secret_basic"},
 		},
 	}
@@ -142,21 +163,47 @@ func main() {
 		connectorNames = append(connectorNames, c.ID)
 	}
 
-	// Start a second Athens instance ("service") that trusts the SSO
-	// via federation and accepts token exchange.
-	go startService(":8082", "http://localhost:8082", issuer, key.Public())
+	// The SSO is a federation entity. Its configuration carries the
+	// protocol key that the service verifies exchanged tokens with.
+	protocolJWK, err := athens.MarshalJWK(athens.PublicKey{KID: "default", Algorithm: "ES256", Key: key.Public()})
+	if err != nil {
+		log.Fatal(err)
+	}
+	opMetadata, err := json.Marshal(map[string]any{
+		"issuer": issuer,
+		"jwks":   athens.JWKSet{Keys: []athens.JWK{protocolJWK}},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	ssoEntity := &federation.Entity{
+		EntityID: issuer,
+		Key:      fedKey,
+		Metadata: &federation.EntityMetadata{OpenIDProvider: opMetadata},
+	}
 
-	go startTestClient(":8081", issuer, connectorNames, store)
+	// Start a second Athens instance ("service") that trusts the SSO
+	// via federation and accepts token exchange, and the test client that
+	// drives both.
+	go startService(serviceAddr, serviceURL, issuer, fedKey.Public())
+	go startTestClient(clientAddr, issuer, connectorNames, store)
+
+	mux := http.NewServeMux()
+	mux.Handle("/", srv.Handler())
+	mux.HandleFunc("GET /.well-known/openid-federation", ssoEntity.ServeEntityConfig)
 
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
 		log.Fatal(err)
 	}
 	log.Printf("SSO server on %s", addr)
-	log.Printf("open http://localhost:8081 in your browser")
-	log.Fatal(srv.Serve(l))
+	log.Printf("open %s in your browser", clientURL)
+	httpServer := &http.Server{Handler: mux, ReadHeaderTimeout: athens.DefaultReadHeaderTimeout}
+	log.Fatal(httpServer.Serve(l))
 }
 
+// SingleKey is a KeyManager with one key generated at startup. Use
+// athens.RotatingKeyManager with a persistent KeyStore for anything real.
 type SingleKey struct {
 	key *ecdsa.PrivateKey
 	kid string

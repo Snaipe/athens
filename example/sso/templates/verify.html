@@ -1,0 +1,8 @@
+{{define "content"}}
+<h1>Verify Device</h1>
+<form method="POST" action="/verify">
+<p>Enter the code shown on your device:</p>
+<input name="user_code" value="{{.UserCode}}" placeholder="XXXX-XXXX"><br>
+<button type="submit">Approve</button>
+</form>
+{{end}}

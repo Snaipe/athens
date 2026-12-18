@@ -1,6 +1,6 @@
 module snai.pe/athens/example/sso
 
-go 1.23.0
+go 1.26
 
 require (
 	snai.pe/athens v0.0.0

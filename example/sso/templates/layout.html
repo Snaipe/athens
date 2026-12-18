@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>{{.Title}}</title>
+<style>
+body { font-family: system-ui, sans-serif; max-width: 800px; margin: 60px auto; text-align: center; }
+pre { background: #f1f5f9; padding: 20px; border-radius: 8px; overflow-x: auto; text-align: left; }
+code.big { font-size: 2em; letter-spacing: 0.2em; background: #f1f5f9; padding: 12px 24px; border-radius: 8px; }
+.meta { color: #64748b; margin-bottom: 20px; }
+a.btn { display: inline-block; padding: 12px 32px; margin: 8px; background: #2563eb; color: white; text-decoration: none; border-radius: 6px; font-size: 16px; }
+a.btn:hover { background: #1d4ed8; }
+a.btn.alt { background: #7c3aed; }
+a.btn.ok { background: #059669; }
+input { font-size: 1.5em; padding: 8px 16px; text-align: center; letter-spacing: 0.2em; text-transform: uppercase; }
+button { padding: 12px 32px; background: #059669; color: white; border: none; border-radius: 6px; font-size: 16px; cursor: pointer; margin-top: 16px; }
+</style>
+</head>
+<body>
+{{template "content" .}}
+</body>
+</html>

@@ -1,0 +1,8 @@
+{{define "content"}}
+<h1>Athens SSO Example</h1>
+<p>Choose a connector to authenticate with.</p>
+{{range .Logins}}<a class="btn" href="{{.URL}}">Login with {{.Name}}</a>
+{{end}}
+<hr style="margin: 32px 0">
+<p><a class="btn alt" href="/device">Device Flow Demo</a></p>
+{{end}}

@@ -1,0 +1,13 @@
+{{define "content"}}
+<h1>Authenticated!</h1>
+<p class="meta">state: {{.State}}</p>
+<h2>SSO Token Response</h2>
+<pre>{{.Tokens}}</pre>
+{{if .AccessToken}}
+<form method="POST" action="/exchange">
+<input type="hidden" name="access_token" value="{{.AccessToken}}">
+<button class="btn ok" type="submit">Exchange at Service (federation)</button>
+</form>
+{{end}}
+<a href="/">Login again</a>
+{{end}}

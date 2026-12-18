@@ -6,295 +6,254 @@
 package main
 
 import (
+	"crypto/rand"
+	"embed"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"html/template"
+	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
+
+	"snai.pe/athens"
 )
 
+//go:embed templates/*.html
+var templateFS embed.FS
+
+// page renders one of the templates inside the shared layout.
+func page(name string) *template.Template {
+	return template.Must(template.ParseFS(templateFS, "templates/layout.html", "templates/"+name))
+}
+
+var (
+	indexPage    = page("index.html")
+	errorPage    = page("error.html")
+	tokensPage   = page("tokens.html")
+	devicePage   = page("device.html")
+	verifyPage   = page("verify.html")
+	approvedPage = page("approved.html")
+	waitingPage  = page("waiting.html")
+	resultPage   = page("result.html")
+)
+
+func render(resp http.ResponseWriter, t *template.Template, data any) {
+	resp.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := t.Execute(resp, data); err != nil {
+		log.Printf("rendering page: %v", err)
+	}
+}
+
+// postForm posts to an Athens endpoint and decodes the JSON reply. On
+// failure, the reply is an OAuth error object.
+func postForm(endpoint string, form url.Values) (map[string]any, error) {
+	resp, err := http.PostForm(endpoint, form)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var result map[string]any
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil {
+		return nil, fmt.Errorf("decoding response from %s: %w", endpoint, err)
+	}
+	return result, nil
+}
+
+const stateCookie = "athens_example_state"
+
+func randomState() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+func pretty(v any) string {
+	b, _ := json.MarshalIndent(v, "", "  ") // a map[string]any always marshals
+	return string(b)
+}
+
+// startTestClient runs the browser-facing demo: login buttons, the token
+// display, the device flow pages and the token exchange link.
 func startTestClient(addr, issuer string, connectors []string, store *MemoryStore) {
+	const (
+		clientID     = "example"
+		clientSecret = "example-secret"
+		callbackURL  = clientURL + "/callback"
+	)
+
 	mux := http.NewServeMux()
 
-	mux.HandleFunc("GET /", func(resp http.ResponseWriter, req *http.Request) {
-		var links string
-		for _, name := range connectors {
-			params := url.Values{
-				"response_type": {"code"},
-				"client_id":     {"example"},
-				"redirect_uri":  {"http://localhost:8081/callback"},
-				"scope":         {"openid profile email"},
-				"connection":    {name},
-				"state":         {"test-state"},
-			}
-			loginURL := issuer + "/authorize?" + params.Encode()
-			links += fmt.Sprintf(`<a class="btn" href="%s">Login with %s</a>`+"\n", loginURL, name)
-		}
-
-		resp.Header().Set("Content-Type", "text/html")
-		fmt.Fprintf(resp, `<!DOCTYPE html>
-<html>
-<head><title>Athens SSO Example</title>
-<style>
-body { font-family: system-ui, sans-serif; max-width: 600px; margin: 80px auto; text-align: center; }
-a.btn { display: inline-block; padding: 12px 32px; margin: 8px; background: #2563eb; color: white; text-decoration: none; border-radius: 6px; font-size: 16px; }
-a.btn:hover { background: #1d4ed8; }
-</style>
-</head>
-<body>
-<h1>Athens SSO Example</h1>
-<p>Choose a connector to authenticate with.</p>
-%s
-<hr style="margin: 32px 0">
-<p><a class="btn" href="/device" style="background: #7c3aed">Device Flow Demo</a></p>
-</body>
-</html>`, links)
-	})
-
-	mux.HandleFunc("GET /callback", func(resp http.ResponseWriter, req *http.Request) {
-		code := req.URL.Query().Get("code")
-		state := req.URL.Query().Get("state")
-
-		if errType := req.URL.Query().Get("error"); errType != "" {
-			resp.Header().Set("Content-Type", "text/html")
-			fmt.Fprintf(resp, `<!DOCTYPE html>
-<html><head><title>Error</title></head>
-<body><h1>Error: %s</h1><p>%s</p><a href="/">Try again</a></body></html>`,
-				errType, req.URL.Query().Get("error_description"))
-			return
-		}
-
-		tokenResp, err := http.PostForm(issuer+"/oauth/token", url.Values{
-			"grant_type":    {"authorization_code"},
-			"code":          {code},
-			"redirect_uri":  {"http://localhost:8081/callback"},
-			"client_id":     {"example"},
-			"client_secret": {"example-secret"},
-		})
+	mux.HandleFunc("GET /{$}", func(resp http.ResponseWriter, req *http.Request) {
+		// state ties the callback to this browser (RFC 6749 §10.12). We
+		// keep a random value in a cookie, and check it when the code
+		// arrives.
+		state, err := randomState()
 		if err != nil {
 			http.Error(resp, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		defer tokenResp.Body.Close()
+		http.SetCookie(resp, &http.Cookie{Name: stateCookie, Value: state, Path: "/callback", HttpOnly: true, SameSite: http.SameSiteLaxMode})
 
-		var tokens map[string]any
-		if err := json.NewDecoder(tokenResp.Body).Decode(&tokens); err != nil {
-			http.Error(resp, err.Error(), http.StatusInternalServerError)
+		type login struct{ Name, URL string }
+		var logins []login
+		for _, name := range connectors {
+			params := url.Values{
+				"response_type": {"code"},
+				"client_id":     {clientID},
+				"redirect_uri":  {callbackURL},
+				"scope":         {"openid profile email offline_access"},
+				"connection":    {name},
+				"state":         {state},
+			}
+			logins = append(logins, login{Name: name, URL: issuer + "/authorize?" + params.Encode()})
+		}
+		render(resp, indexPage, map[string]any{"Title": "Athens SSO Example", "Logins": logins})
+	})
+
+	mux.HandleFunc("GET /callback", func(resp http.ResponseWriter, req *http.Request) {
+		q := req.URL.Query()
+		if c, err := req.Cookie(stateCookie); err != nil || c.Value == "" || c.Value != q.Get("state") {
+			render(resp, errorPage, map[string]any{"Title": "Error", "Code": "state mismatch", "Description": "the callback does not belong to this login attempt", "Retry": "/"})
 			return
 		}
-
-		pretty, _ := json.MarshalIndent(tokens, "", "  ")
-
-		accessToken, _ := tokens["access_token"].(string)
-
-		// Build a link to exchange the token at the service
-		exchangeParams := url.Values{
-			"access_token": {accessToken},
+		if code := q.Get("error"); code != "" {
+			render(resp, errorPage, map[string]any{"Title": "Error", "Code": code, "Description": q.Get("error_description"), "Retry": "/"})
+			return
 		}
-
-		resp.Header().Set("Content-Type", "text/html")
-		fmt.Fprintf(resp, `<!DOCTYPE html>
-<html>
-<head><title>Authenticated</title>
-<style>
-body { font-family: system-ui, sans-serif; max-width: 800px; margin: 40px auto; }
-pre { background: #f1f5f9; padding: 20px; border-radius: 8px; overflow-x: auto; }
-.meta { color: #64748b; margin-bottom: 20px; }
-a.btn { display: inline-block; padding: 10px 24px; margin: 8px 8px 8px 0; background: #059669; color: white; text-decoration: none; border-radius: 6px; }
-a.btn:hover { background: #047857; }
-</style>
-</head>
-<body>
-<h1>Authenticated!</h1>
-<p class="meta">state: %s</p>
-<h2>SSO Token Response</h2>
-<pre>%s</pre>
-<a class="btn" href="/exchange?%s">Exchange at Service (federation)</a>
-<a href="/">Login again</a>
-</body>
-</html>`, state, pretty, exchangeParams.Encode())
+		tokens, err := postForm(issuer+"/oauth/token", url.Values{
+			"grant_type":    {athens.GrantAuthorizationCode},
+			"code":          {q.Get("code")},
+			"redirect_uri":  {callbackURL},
+			"client_id":     {clientID},
+			"client_secret": {clientSecret},
+		})
+		if err != nil {
+			http.Error(resp, err.Error(), http.StatusBadGateway)
+			return
+		}
+		accessToken, _ := tokens["access_token"].(string)
+		render(resp, tokensPage, map[string]any{
+			"Title":       "Authenticated",
+			"State":       q.Get("state"),
+			"Tokens":      pretty(tokens),
+			"AccessToken": accessToken,
+		})
 	})
 
 	mux.HandleFunc("GET /device", func(resp http.ResponseWriter, req *http.Request) {
 		// Initiate device flow
-		deviceResp, err := http.PostForm(issuer+"/oauth/device", url.Values{
-			"client_id": {"example"},
-			"scope":     {"openid email"},
+		device, err := postForm(issuer+"/oauth/device", url.Values{
+			"client_id":     {clientID},
+			"client_secret": {clientSecret},
+			"scope":         {"openid email"},
 		})
 		if err != nil {
-			http.Error(resp, err.Error(), http.StatusInternalServerError)
+			http.Error(resp, err.Error(), http.StatusBadGateway)
 			return
 		}
-		defer deviceResp.Body.Close()
-
-		var device map[string]any
-		json.NewDecoder(deviceResp.Body).Decode(&device)
-
 		userCode, _ := device["user_code"].(string)
 		deviceCode, _ := device["device_code"].(string)
-
-		resp.Header().Set("Content-Type", "text/html")
-		fmt.Fprintf(resp, `<!DOCTYPE html>
-<html>
-<head><title>Device Flow</title>
-<style>
-body { font-family: system-ui, sans-serif; max-width: 600px; margin: 80px auto; text-align: center; }
-code { font-size: 2em; letter-spacing: 0.2em; background: #f1f5f9; padding: 12px 24px; border-radius: 8px; }
-a.btn { display: inline-block; padding: 10px 24px; margin: 16px 8px; background: #2563eb; color: white; text-decoration: none; border-radius: 6px; }
-</style>
-</head>
-<body>
-<h1>Device Flow</h1>
-<p>Enter this code on the verification page:</p>
-<p><code>%s</code></p>
-<a class="btn" href="/verify?user_code=%s" target="_blank">Open Verification Page</a>
-<a class="btn" href="/device/poll?device_code=%s">Check for Token</a>
-</body>
-</html>`, userCode, url.QueryEscape(userCode), url.QueryEscape(deviceCode))
+		if userCode == "" || deviceCode == "" {
+			render(resp, errorPage, map[string]any{"Title": "Error", "Code": device["error"], "Description": device["error_description"], "Retry": "/"})
+			return
+		}
+		render(resp, devicePage, map[string]any{
+			"Title":     "Device Flow",
+			"UserCode":  userCode,
+			"VerifyURL": "/verify?" + url.Values{"user_code": {userCode}}.Encode(),
+			"PollURL":   "/device/poll?" + url.Values{"device_code": {deviceCode}}.Encode(),
+		})
 	})
 
 	mux.HandleFunc("GET /verify", func(resp http.ResponseWriter, req *http.Request) {
-		userCode := req.URL.Query().Get("user_code")
-		resp.Header().Set("Content-Type", "text/html")
-		fmt.Fprintf(resp, `<!DOCTYPE html>
-<html>
-<head><title>Verify Device</title>
-<style>
-body { font-family: system-ui, sans-serif; max-width: 600px; margin: 80px auto; text-align: center; }
-input { font-size: 1.5em; padding: 8px 16px; text-align: center; letter-spacing: 0.2em; text-transform: uppercase; }
-button { padding: 12px 32px; background: #059669; color: white; border: none; border-radius: 6px; font-size: 16px; cursor: pointer; margin-top: 16px; }
-</style>
-</head>
-<body>
-<h1>Verify Device</h1>
-<form method="POST" action="/verify">
-<p>Enter the code shown on your device:</p>
-<input name="user_code" value="%s" placeholder="XXXX-XXXX"><br>
-<button type="submit">Approve</button>
-</form>
-</body>
-</html>`, userCode)
+		render(resp, verifyPage, map[string]any{"Title": "Verify Device", "UserCode": req.URL.Query().Get("user_code")})
 	})
 
 	mux.HandleFunc("POST /verify", func(resp http.ResponseWriter, req *http.Request) {
-		req.ParseForm()
-		userCode := req.Form.Get("user_code")
-
-		user, _ := store.GetOrCreateUser(req.Context(), "device", "device-user", map[string]any{
-			"name": "Device User",
-		})
-		err := store.ApproveDeviceAuth(req.Context(), userCode, user.Subject)
-		resp.Header().Set("Content-Type", "text/html")
-		if err != nil {
-			fmt.Fprintf(resp, `<!DOCTYPE html>
-<html><body><h1>Error</h1><p>%s</p><a href="/verify">Try again</a></body></html>`, err.Error())
+		if err := req.ParseForm(); err != nil {
+			http.Error(resp, err.Error(), http.StatusBadRequest)
 			return
 		}
-		fmt.Fprintf(resp, `<!DOCTYPE html>
-<html>
-<head><style>body { font-family: system-ui, sans-serif; max-width: 600px; margin: 80px auto; text-align: center; }</style></head>
-<body><h1>Approved!</h1><p>You can close this tab. The device will receive its token shortly.</p></body></html>`)
+		userCode := req.Form.Get("user_code")
+		// In real life, the verification page sits behind the SSO login.
+		// The demo just approves as a fixed user.
+		user, err := store.GetOrCreateUser(req.Context(), "device", "device-user", map[string]any{"name": "Device User"})
+		if err == nil {
+			err = store.ApproveDeviceAuth(req.Context(), userCode, user.Subject)
+		}
+		if err != nil {
+			render(resp, errorPage, map[string]any{"Title": "Error", "Code": "approval failed", "Description": err.Error(), "Retry": "/verify"})
+			return
+		}
+		render(resp, approvedPage, map[string]any{"Title": "Approved"})
 	})
 
 	mux.HandleFunc("GET /device/poll", func(resp http.ResponseWriter, req *http.Request) {
 		deviceCode := req.URL.Query().Get("device_code")
-
-		tokenResp, err := http.PostForm(issuer+"/oauth/token", url.Values{
-			"grant_type":  {"urn:ietf:params:oauth:grant-type:device_code"},
-			"device_code": {deviceCode},
-			"client_id":   {"example"},
+		result, err := postForm(issuer+"/oauth/token", url.Values{
+			"grant_type":    {athens.GrantDeviceCode},
+			"device_code":   {deviceCode},
+			"client_id":     {clientID},
+			"client_secret": {clientSecret},
 		})
 		if err != nil {
-			http.Error(resp, err.Error(), http.StatusInternalServerError)
+			http.Error(resp, err.Error(), http.StatusBadGateway)
 			return
 		}
-		defer tokenResp.Body.Close()
-
-		var result map[string]any
-		json.NewDecoder(tokenResp.Body).Decode(&result)
-
-		if errCode, ok := result["error"]; ok {
-			resp.Header().Set("Content-Type", "text/html")
-			fmt.Fprintf(resp, `<!DOCTYPE html>
-<html>
-<head><title>Waiting...</title>
-<style>body { font-family: system-ui, sans-serif; max-width: 600px; margin: 80px auto; text-align: center; }
-a.btn { display: inline-block; padding: 10px 24px; margin: 16px; background: #2563eb; color: white; text-decoration: none; border-radius: 6px; }</style>
-</head>
-<body>
-<h1>Waiting for approval...</h1>
-<p>Status: <code>%s</code></p>
-<a class="btn" href="/device/poll?device_code=%s">Check Again</a>
-</body></html>`, errCode, url.QueryEscape(deviceCode))
+		if status, ok := result["error"]; ok {
+			render(resp, waitingPage, map[string]any{
+				"Title":   "Waiting...",
+				"Status":  status,
+				"PollURL": "/device/poll?" + url.Values{"device_code": {deviceCode}}.Encode(),
+			})
 			return
 		}
-
-		pretty, _ := json.MarshalIndent(result, "", "  ")
-		resp.Header().Set("Content-Type", "text/html")
-		fmt.Fprintf(resp, `<!DOCTYPE html>
-<html>
-<head><title>Device Authenticated</title>
-<style>
-body { font-family: system-ui, sans-serif; max-width: 800px; margin: 40px auto; }
-pre { background: #f1f5f9; padding: 20px; border-radius: 8px; overflow-x: auto; }
-</style>
-</head>
-<body>
-<h1>Device Authenticated!</h1>
-<pre>%s</pre>
-<a href="/">Start over</a>
-</body></html>`, pretty)
+		render(resp, resultPage, map[string]any{"Title": "Device Authenticated!", "Tokens": pretty(result)})
 	})
 
-	mux.HandleFunc("GET /exchange", func(resp http.ResponseWriter, req *http.Request) {
-		accessToken := req.URL.Query().Get("access_token")
+	// This is a POST so that the token travels in the body rather than in
+	// a URL that ends up in logs and browser history.
+	mux.HandleFunc("POST /exchange", func(resp http.ResponseWriter, req *http.Request) {
+		if err := req.ParseForm(); err != nil {
+			http.Error(resp, err.Error(), http.StatusBadRequest)
+			return
+		}
+		accessToken := req.Form.Get("access_token")
 		if accessToken == "" {
 			http.Error(resp, "missing access_token", http.StatusBadRequest)
 			return
 		}
-
-		// Exchange the SSO token at the service via RFC 8693
-		serviceURL := "http://localhost:8082/oauth/token"
-		exchangeResp, err := http.PostForm(serviceURL, url.Values{
-			"grant_type":         {"urn:ietf:params:oauth:grant-type:token-exchange"},
+		// Exchange the SSO token at the service (RFC 8693).
+		tokenURL := serviceURL + "/oauth/token"
+		result, err := postForm(tokenURL, url.Values{
+			"grant_type":         {athens.GrantTokenExchange},
 			"subject_token":      {accessToken},
-			"subject_token_type": {"urn:ietf:params:oauth:token-type:access_token"},
+			"subject_token_type": {athens.TokenTypeAccessToken},
+			"scope":              {"openid profile email"},
 			"client_id":          {"service-client"},
 			"client_secret":      {"service-secret"},
 		})
 		if err != nil {
-			http.Error(resp, err.Error(), http.StatusInternalServerError)
+			http.Error(resp, err.Error(), http.StatusBadGateway)
 			return
 		}
-		defer exchangeResp.Body.Close()
-
-		var result map[string]any
-		if err := json.NewDecoder(exchangeResp.Body).Decode(&result); err != nil {
-			http.Error(resp, err.Error(), http.StatusInternalServerError)
-			return
-		}
-
-		pretty, _ := json.MarshalIndent(result, "", "  ")
-
-		resp.Header().Set("Content-Type", "text/html")
-		fmt.Fprintf(resp, `<!DOCTYPE html>
-<html>
-<head><title>Token Exchange</title>
-<style>
-body { font-family: system-ui, sans-serif; max-width: 800px; margin: 40px auto; }
-pre { background: #f1f5f9; padding: 20px; border-radius: 8px; overflow-x: auto; }
-</style>
-</head>
-<body>
-<h1>Token Exchange (Federation)</h1>
-<p>Exchanged SSO token at <code>%s</code></p>
-<h2>Service Token Response</h2>
-<pre>%s</pre>
-<a href="/">Start over</a>
-</body>
-</html>`, serviceURL, pretty)
+		render(resp, resultPage, map[string]any{
+			"Title":  "Token Exchange (Federation)",
+			"Note":   "Exchanged SSO token at " + tokenURL,
+			"Tokens": pretty(result),
+		})
 	})
 
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Fatal(err)
+	}
 	log.Printf("test client on %s", addr)
-	log.Fatal(http.ListenAndServe(addr, mux))
+	httpServer := &http.Server{Handler: mux, ReadHeaderTimeout: athens.DefaultReadHeaderTimeout}
+	log.Fatal(httpServer.Serve(l))
 }

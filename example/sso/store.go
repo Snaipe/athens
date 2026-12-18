@@ -8,26 +8,41 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"fmt"
+	"maps"
 	"sync"
 	"time"
 
 	"snai.pe/athens"
 )
 
+// MemoryStore keeps everything in maps. It is the reference
+// implementation of the store interfaces, written to be copied, not
+// deployed.
 type MemoryStore struct {
 	mu        sync.Mutex
 	codes     map[string]*athens.AuthCode
 	tokenRecs map[string]*athens.TokenRecord
 	pending   map[string]*athens.PendingAuth
-	tokens    map[string]map[string]any
+	tokens    map[string]opaqueToken
 	devices   map[string]*athens.DeviceAuth
 	userCodes map[string]string // user_code -> device_code
 
 	users      map[string]*athens.User // subject -> user
-	emailIndex map[string]string       // email -> subject
-	connIndex  map[string]string       // "connection:upstream_subject" -> subject
+	emailIndex map[string]string       // verified email -> subject
+	connIndex  map[connKey]string      // upstream identity -> subject
+}
+
+type connKey struct {
+	Connection string
+	Subject    string
+}
+
+type opaqueToken struct {
+	claims    map[string]any
+	expiresAt time.Time
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -35,12 +50,22 @@ func NewMemoryStore() *MemoryStore {
 		codes:      make(map[string]*athens.AuthCode),
 		tokenRecs:  make(map[string]*athens.TokenRecord),
 		pending:    make(map[string]*athens.PendingAuth),
-		tokens:     make(map[string]map[string]any),
+		tokens:     make(map[string]opaqueToken),
 		devices:    make(map[string]*athens.DeviceAuth),
 		userCodes:  make(map[string]string),
 		users:      make(map[string]*athens.User),
 		emailIndex: make(map[string]string),
-		connIndex:  make(map[string]string),
+		connIndex:  make(map[connKey]string),
+	}
+}
+
+// snapshot copies a user, so that callers never read a map that we keep
+// mutating under our lock.
+func snapshot(u *athens.User) *athens.User {
+	return &athens.User{
+		Subject:     u.Subject,
+		Claims:      maps.Clone(u.Claims),
+		Connections: maps.Clone(u.Connections),
 	}
 }
 
@@ -48,27 +73,28 @@ func (s *MemoryStore) GetOrCreateUser(_ context.Context, connection string, upst
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	connKey := connection + ":" + upstreamSubject
+	key := connKey{connection, upstreamSubject}
 
 	// check if this connection+subject is already linked
-	if subject, ok := s.connIndex[connKey]; ok {
+	if subject, ok := s.connIndex[key]; ok {
 		user := s.users[subject]
-		for k, v := range claims {
-			user.Claims[k] = v
-		}
-		return user, nil
+		mergeClaims(user.Claims, claims)
+		return snapshot(user), nil
 	}
 
-	// try to merge by email
-	if email, ok := claims["email"].(string); ok && email != "" {
+	// try to merge by email. Note that we only do this on a verified
+	// email; an unverified one is whatever the user typed at the upstream
+	// provider, and merging on it would let anyone claim an existing
+	// account.
+	email, _ := claims["email"].(string)
+	verified, _ := claims["email_verified"].(bool)
+	if email != "" && verified {
 		if subject, ok := s.emailIndex[email]; ok {
 			user := s.users[subject]
 			user.Connections[connection] = upstreamSubject
-			s.connIndex[connKey] = subject
-			for k, v := range claims {
-				user.Claims[k] = v
-			}
-			return user, nil
+			s.connIndex[key] = subject
+			mergeClaims(user.Claims, claims)
+			return snapshot(user), nil
 		}
 	}
 
@@ -81,15 +107,29 @@ func (s *MemoryStore) GetOrCreateUser(_ context.Context, connection string, upst
 
 	user := &athens.User{
 		Subject:     subject,
-		Claims:      claims,
+		Claims:      maps.Clone(claims),
 		Connections: map[string]string{connection: upstreamSubject},
 	}
 	s.users[subject] = user
-	s.connIndex[connKey] = subject
-	if email, ok := claims["email"].(string); ok && email != "" {
+	s.connIndex[key] = subject
+	if email != "" && verified {
 		s.emailIndex[email] = subject
 	}
-	return user, nil
+	return snapshot(user), nil
+}
+
+// mergeClaims updates a user's claims from a fresh login. We never let an
+// unverified email replace a verified one, because the verified address
+// is what justified merging the accounts in the first place.
+func mergeClaims(dst, src map[string]any) {
+	verified, _ := dst["email_verified"].(bool)
+	incomingVerified, _ := src["email_verified"].(bool)
+	for k, v := range src {
+		if (k == "email" || k == "email_verified") && verified && !incomingVerified {
+			continue
+		}
+		dst[k] = v
+	}
 }
 
 func (s *MemoryStore) GetUser(_ context.Context, subject string) (*athens.User, error) {
@@ -99,7 +139,7 @@ func (s *MemoryStore) GetUser(_ context.Context, subject string) (*athens.User, 
 	if !ok {
 		return nil, fmt.Errorf("unknown user: %s", subject)
 	}
-	return user, nil
+	return snapshot(user), nil
 }
 
 func (s *MemoryStore) SaveCode(_ context.Context, code *athens.AuthCode) error {
@@ -113,11 +153,10 @@ func (s *MemoryStore) RedeemCode(_ context.Context, code string) (*athens.AuthCo
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c, ok := s.codes[code]
-	if !ok || time.Now().After(c.ExpiresAt) {
-		delete(s.codes, code)
-		return nil, fmt.Errorf("invalid or expired code")
-	}
 	delete(s.codes, code)
+	if !ok {
+		return nil, fmt.Errorf("unknown code")
+	}
 	return c, nil
 }
 
@@ -144,18 +183,6 @@ func (s *MemoryStore) IsRevoked(_ context.Context, tokenID string) (bool, error)
 	return ok && rec.Revoked, nil
 }
 
-func (s *MemoryStore) TokensBySubject(_ context.Context, subject string) ([]*athens.TokenRecord, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var result []*athens.TokenRecord
-	for _, rec := range s.tokenRecs {
-		if rec.Subject == subject {
-			result = append(result, rec)
-		}
-	}
-	return result, nil
-}
-
 func (s *MemoryStore) SavePendingAuth(_ context.Context, auth *athens.PendingAuth) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -167,34 +194,40 @@ func (s *MemoryStore) GetPendingAuth(_ context.Context, state string) (*athens.P
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p, ok := s.pending[state]
-	if !ok || time.Now().After(p.ExpiresAt) {
-		delete(s.pending, state)
-		return nil, fmt.Errorf("invalid or expired session")
-	}
 	delete(s.pending, state)
+	if !ok {
+		return nil, fmt.Errorf("unknown session")
+	}
 	return p, nil
 }
 
-func (s *MemoryStore) SaveToken(_ context.Context, token string, claims map[string]any, _ time.Time) error {
+func (s *MemoryStore) SaveToken(_ context.Context, token string, claims map[string]any, expiresAt time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.tokens[token] = claims
+	s.tokens[token] = opaqueToken{claims: claims, expiresAt: expiresAt}
 	return nil
 }
 
 func (s *MemoryStore) GetToken(_ context.Context, token string) (map[string]any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	claims, ok := s.tokens[token]
+	t, ok := s.tokens[token]
 	if !ok {
-		return nil, fmt.Errorf("unknown token")
+		return nil, athens.UnknownToken(nil)
 	}
-	return claims, nil
+	if !t.expiresAt.IsZero() && time.Now().After(t.expiresAt) {
+		delete(s.tokens, token)
+		return nil, athens.UnknownToken(fmt.Errorf("token expired"))
+	}
+	return t.claims, nil
 }
 
 func (s *MemoryStore) DeleteToken(_ context.Context, token string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, ok := s.tokens[token]; !ok {
+		return athens.UnknownToken(nil)
+	}
 	delete(s.tokens, token)
 	return nil
 }
@@ -202,7 +235,16 @@ func (s *MemoryStore) DeleteToken(_ context.Context, token string) error {
 func (s *MemoryStore) SaveDeviceAuth(_ context.Context, auth *athens.DeviceAuth) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.devices[auth.DeviceCode] = auth
+	if dc, ok := s.userCodes[auth.UserCode]; ok && dc != auth.DeviceCode {
+		return fmt.Errorf("user code %s already in use", auth.UserCode)
+	}
+	saved := *auth
+	// Polls re-save the copy they read to record LastPolledAt. If an
+	// approval landed in between, we must not lose it.
+	if cur, ok := s.devices[auth.DeviceCode]; ok && cur.Approved && !saved.Approved {
+		saved.Approved, saved.Subject = cur.Approved, cur.Subject
+	}
+	s.devices[auth.DeviceCode] = &saved
 	s.userCodes[auth.UserCode] = auth.DeviceCode
 	return nil
 }
@@ -214,7 +256,10 @@ func (s *MemoryStore) GetDeviceAuth(_ context.Context, deviceCode string) (*athe
 	if !ok {
 		return nil, fmt.Errorf("unknown device code")
 	}
-	return a, nil
+	// Hand out a copy. The verification page approves the record under
+	// this lock while a poll is still reading the value it was handed.
+	copy := *a
+	return &copy, nil
 }
 
 func (s *MemoryStore) GetDeviceAuthByUserCode(_ context.Context, userCode string) (*athens.DeviceAuth, error) {
@@ -224,7 +269,8 @@ func (s *MemoryStore) GetDeviceAuthByUserCode(_ context.Context, userCode string
 	if !ok {
 		return nil, fmt.Errorf("unknown user code")
 	}
-	return s.devices[dc], nil
+	copy := *s.devices[dc]
+	return &copy, nil
 }
 
 func (s *MemoryStore) ApproveDeviceAuth(_ context.Context, userCode string, subject string) error {
@@ -240,6 +286,17 @@ func (s *MemoryStore) ApproveDeviceAuth(_ context.Context, userCode string, subj
 	return nil
 }
 
+func (s *MemoryStore) DeleteDeviceAuth(_ context.Context, deviceCode string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if auth, ok := s.devices[deviceCode]; ok {
+		delete(s.userCodes, auth.UserCode)
+		delete(s.devices, deviceCode)
+	}
+	return nil
+}
+
+// StaticClients is a fixed client list.
 type StaticClients struct {
 	Clients map[string]*athens.Client
 }
@@ -253,10 +310,9 @@ func (s *StaticClients) GetClient(_ context.Context, id string) (*athens.Client,
 }
 
 func (s *StaticClients) ValidateSecret(_ context.Context, client *athens.Client, secret string) error {
-	if client.Public {
-		return nil
-	}
-	if client.Secret != secret {
+	// Empty secrets never match. Clients registered without one aren't
+	// public because of it.
+	if client.Secret == "" || subtle.ConstantTimeCompare([]byte(client.Secret), []byte(secret)) != 1 {
 		return fmt.Errorf("invalid client secret")
 	}
 	return nil

@@ -12,6 +12,7 @@ import (
 	"crypto/rand"
 	"log"
 	"net"
+	"net/http"
 
 	"snai.pe/athens"
 	"snai.pe/athens/federation"
@@ -21,7 +22,7 @@ import (
 // startService runs a second Athens instance that trusts the SSO server
 // via federation. It accepts token exchange requests: present a token
 // from the SSO, get back a service-specific token.
-func startService(addr, serviceIssuer string, ssoIssuer string, ssoKey crypto.PublicKey) {
+func startService(addr, serviceIssuer string, ssoIssuer string, ssoFederationKey crypto.PublicKey) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		log.Fatal(err)
@@ -29,13 +30,17 @@ func startService(addr, serviceIssuer string, ssoIssuer string, ssoKey crypto.Pu
 
 	jwt := jwtminter.New(jwtminter.Config{Issuer: serviceIssuer})
 
-	// Trust the SSO as a federation trust anchor. In production this
-	// would resolve dynamically via trust chains; here we configure the
-	// SSO's public key directly as a trust anchor.
+	// Trust the SSO as a federation trust anchor. We pin its federation
+	// key here; the resolver fetches its entity configuration, verifies it
+	// with that key, and reads the protocol key that signed the exchanged
+	// token out of the openid_provider metadata.
 	resolver := federation.NewResolver([]federation.TrustAnchor{{
 		EntityID: ssoIssuer,
-		Keys:     []crypto.PublicKey{ssoKey},
+		Keys:     []crypto.PublicKey{ssoFederationKey},
 	}})
+	// Entity IDs are plain http:// on localhost. Real deployments only
+	// resolve https:// entities.
+	resolver.AllowInsecure = true
 
 	fedEntity := &federation.Entity{
 		EntityID:       serviceIssuer,
@@ -44,24 +49,21 @@ func startService(addr, serviceIssuer string, ssoIssuer string, ssoKey crypto.Pu
 		Resolver:       resolver,
 	}
 
-	store := NewMemoryStore()
-
 	srv := &athens.Server{
 		Clients: &StaticClients{
 			Clients: map[string]*athens.Client{
 				"service-client": {
 					ID:         "service-client",
 					Secret:     "service-secret",
-					GrantTypes: []string{"urn:ietf:params:oauth:grant-type:token-exchange"},
+					GrantTypes: []string{athens.GrantTokenExchange},
 					Scope:      []string{"openid", "profile", "email"},
 				},
 			},
 		},
-		Minter:            jwt,
-		Validator:         jwt,
+		AccessTokens:      jwt,
 		ExchangeValidator: &federation.Validator{Entity: fedEntity},
 		Keys:              &SingleKey{key: key, kid: "service-key"},
-		Store:             store,
+		Store:             NewMemoryStore(),
 		OpenIDConfig: athens.OpenIDConfiguration{
 			Issuer:                           serviceIssuer,
 			TokenEndpoint:                    serviceIssuer + "/oauth/token",
@@ -72,11 +74,15 @@ func startService(addr, serviceIssuer string, ssoIssuer string, ssoKey crypto.Pu
 		},
 	}
 
+	mux := http.NewServeMux()
+	mux.Handle("/", srv.Handler())
+	mux.HandleFunc("GET /.well-known/openid-federation", fedEntity.ServeEntityConfig)
+
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
 		log.Fatal(err)
 	}
-
 	log.Printf("service on %s (trusts SSO via federation)", addr)
-	log.Fatal(srv.Serve(l))
+	httpServer := &http.Server{Handler: mux, ReadHeaderTimeout: athens.DefaultReadHeaderTimeout}
+	log.Fatal(httpServer.Serve(l))
 }

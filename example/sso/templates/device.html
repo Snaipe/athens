@@ -1,0 +1,7 @@
+{{define "content"}}
+<h1>Device Flow</h1>
+<p>Enter this code on the verification page:</p>
+<p><code class="big">{{.UserCode}}</code></p>
+<a class="btn" href="{{.VerifyURL}}" target="_blank">Open Verification Page</a>
+<a class="btn" href="{{.PollURL}}">Check for Token</a>
+{{end}}
